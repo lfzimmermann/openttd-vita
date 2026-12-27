@@ -417,10 +417,10 @@ index 0589605..432a9b6 100644
  	/* First tell the game we're bootstrapping. */
 diff --git a/src/controller.cpp b/src/controller.cpp
 new file mode 100644
-index 0000000..af5e179
+index 0000000..b980212
 --- /dev/null
 +++ b/src/controller.cpp
-@@ -0,0 +1,1695 @@
+@@ -0,0 +1,1731 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -832,6 +832,9 @@ index 0000000..af5e179
 +	/* Rear touchpad is strictly DISABLED / UNBOUND by default. */
 +	this->rear_touch_mode = RearTouchMode::Disabled;
 +	this->rear_touch_sensitivity = 100;
++
++	/* Top toolbar is visible by default until user enables hiding it. */
++	this->hide_top_toolbar = false;
 +}
 +
 +void ControllerConfig::Load(const IniFile &ini)
@@ -897,6 +900,12 @@ index 0000000..af5e179
 +			this->rear_touch_sensitivity = static_cast<uint8_t>(ParseIntClamped(*item->value, this->rear_touch_sensitivity, 50, 250));
 +		}
 +	}
++
++	if (const IniGroup *ui = ini.GetGroup("ui"); ui != nullptr) {
++		if (const IniItem *item = ui->GetItem("hide_top_toolbar"); item != nullptr && item->value.has_value()) {
++			this->hide_top_toolbar = ParseBoolStr(*item->value, this->hide_top_toolbar);
++		}
++	}
 +}
 +
 +void ControllerConfig::Save(IniFile &ini) const
@@ -925,6 +934,9 @@ index 0000000..af5e179
 +	IniGroup &rear = ini.GetOrCreateGroup("rear_touch");
 +	rear.GetOrCreateItem("mode").SetValue(RearTouchModeConfigName(this->rear_touch_mode));
 +	rear.GetOrCreateItem("sensitivity").SetValue(fmt::format("{}", this->rear_touch_sensitivity));
++
++	IniGroup &ui = ini.GetOrCreateGroup("ui");
++	ui.GetOrCreateItem("hide_top_toolbar").SetValue(this->hide_top_toolbar ? "true" : "false");
 +}
 +
 +/* static */ ControllerButton ControllerConfig::RearZoneFromCoords(float nx, float ny)
@@ -2105,6 +2117,7 @@ index 0000000..af5e179
 +	IniFile ini{};
 +	ini.LoadFromDisk(_controller_file, Subdirectory::None);
 +	ControllerManager::Get().GetConfig().Load(ini);
++	ApplyTopToolbarVisibility();
 +}
 +
 +void SaveControllerToConfig()
@@ -2116,12 +2129,35 @@ index 0000000..af5e179
 +	ControllerManager::Get().GetConfig().Save(ini);
 +	ini.SaveToDisk(_controller_file);
 +}
++
++bool IsMainToolbarHidden()
++{
++	return ControllerManager::Get().GetConfig().hide_top_toolbar &&
++		_game_mode != GameMode::Menu &&
++		_game_mode != GameMode::Bootstrap;
++}
++
++void ApplyTopToolbarVisibility()
++{
++	if (_game_mode == GameMode::Menu || _game_mode == GameMode::Bootstrap) return;
++
++	CloseWindowByClass(WindowClass::DropdownMenu);
++	if (Window *wt = FindWindowById(WindowClass::MainToolbar, 0); wt != nullptr) {
++		if (!IsMainToolbarHidden()) {
++			PositionMainToolbar(wt);
++		}
++	}
++	if (_screen.width > 0 && _screen.height > 0) {
++		RelocateAllWindows(_screen.width, _screen.height);
++		MarkWholeScreenDirty();
++	}
++}
 diff --git a/src/controller.h b/src/controller.h
 new file mode 100644
-index 0000000..5fce58e
+index 0000000..97724f8
 --- /dev/null
 +++ b/src/controller.h
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,339 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -2265,6 +2301,8 @@ index 0000000..5fce58e
 +
 +	RearTouchMode rear_touch_mode = RearTouchMode::Disabled; ///< Unbound by default.
 +	uint8_t rear_touch_sensitivity = 100;  ///< 50..250 (%)
++
++	bool hide_top_toolbar = false;         ///< Hide the top toolbar during gameplay (use radial menu instead).
 +
 +	ControllerConfig() { this->ResetToDefaults(); }
 +
@@ -2452,13 +2490,19 @@ index 0000000..5fce58e
 +void SaveControllerToConfig();
 +void ShowControllerSettingsWindow();
 +
++/** Whether the top main toolbar should currently be hidden in gameplay / scenario editor. */
++bool IsMainToolbarHidden();
++
++/** Apply changes to the top toolbar visibility setting cleanly to open windows. */
++void ApplyTopToolbarVisibility();
++
 +#endif /* CONTROLLER_H */
 diff --git a/src/controller_gui.cpp b/src/controller_gui.cpp
 new file mode 100644
-index 0000000..787bad3
+index 0000000..907a729
 --- /dev/null
 +++ b/src/controller_gui.cpp
-@@ -0,0 +1,834 @@
+@@ -0,0 +1,858 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -2515,9 +2559,16 @@ index 0000000..787bad3
 +static DropDownList BuildActionDropDownList()
 +{
 +	DropDownList list;
++	/* Keep Unbound and Toolbar Radial Menu right at the top for quick access on small screens. */
++	auto add = [&](ControllerAction act) {
++		list.push_back(MakeDropDownListStringItem(std::string{ControllerActionDisplayName(act)}, to_underlying(act)));
++	};
++	add(ControllerAction::None);
++	add(ControllerAction::RadialMenu);
 +	for (uint8_t i = 0; i < to_underlying(ControllerAction::End); ++i) {
 +		ControllerAction act = static_cast<ControllerAction>(i);
-+		list.push_back(MakeDropDownListStringItem(std::string{ControllerActionDisplayName(act)}, i));
++		if (act == ControllerAction::None || act == ControllerAction::RadialMenu) continue;
++		add(act);
 +	}
 +	return list;
 +}
@@ -2593,6 +2644,7 @@ index 0000000..787bad3
 +	{
 +		const ControllerConfig &cfg = ControllerManager::Get().GetConfig();
 +
++		this->SetWidgetLoweredState(WID_CS_HIDE_TOP_TOOLBAR, cfg.hide_top_toolbar);
 +		this->SetWidgetLoweredState(WID_CS_INVERT_LEFT_Y, cfg.invert_left_y);
 +		this->SetWidgetLoweredState(WID_CS_INVERT_RIGHT_Y, cfg.invert_right_y);
 +
@@ -2708,6 +2760,9 @@ index 0000000..787bad3
 +
 +			case WID_CS_ACTION_DROPDOWN:
 +				return std::string{ControllerActionDisplayName(cfg.GetBinding(this->SelectedPhysicalButton()))};
++
++			case WID_CS_HIDE_TOP_TOOLBAR_TEXT:
++				return this->GetToggleLabel(STR_CONTROLS_HIDE_TOP_TOOLBAR, cfg.hide_top_toolbar);
 +
 +			case WID_CS_LEFT_STICK_DROPDOWN:
 +				return std::string{StickModeDisplayName(cfg.left_stick_mode)};
@@ -2973,6 +3028,14 @@ index 0000000..787bad3
 +				this->SetDirty();
 +				break;
 +
++			case WID_CS_HIDE_TOP_TOOLBAR:
++				SndClickBeep();
++				cfg.hide_top_toolbar = !cfg.hide_top_toolbar;
++				ApplyTopToolbarVisibility();
++				SaveControllerToConfig();
++				this->RefreshWidgetStates();
++				break;
++
 +			case WID_CS_LEFT_STICK_DROPDOWN:
 +				ShowDropDownList(this, BuildStickModeDropDownList(), to_underlying(cfg.left_stick_mode), widget);
 +				break;
@@ -3043,6 +3106,7 @@ index 0000000..787bad3
 +				ControllerManager::Get().CancelCapture();
 +				cfg.ResetToDefaults();
 +				ControllerManager::Get().ReleaseAllHeldStates();
++				ApplyTopToolbarVisibility();
 +				SaveControllerToConfig();
 +				this->RefreshWidgetStates();
 +				break;
@@ -3158,6 +3222,10 @@ index 0000000..787bad3
 +						NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
 +							NWidget(WWT_TEXTBTN, CTRL_BTN, WID_CS_DETECT_BUTTON), SetStringTip(STR_CONTROLS_DETECT_BUTTON, STR_CONTROLS_DETECT_BUTTON_TOOLTIP), SetFill(1, 0),
 +							NWidget(WWT_PUSHTXTBTN, CTRL_BTN, WID_CS_UNBIND_BUTTON), SetStringTip(STR_CONTROLS_UNBIND_BUTTON), SetFill(1, 0),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_BOOLBTN, CTRL_BG, WID_CS_HIDE_TOP_TOOLBAR), SetAlternateColourTip(CTRL_BTN, STR_CONTROLS_HIDE_TOP_TOOLBAR_TOOLTIP),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_HIDE_TOP_TOOLBAR_TEXT), SetTextStyle(CTRL_LABEL), SetToolTip(STR_CONTROLS_HIDE_TOP_TOOLBAR_TOOLTIP), SetFill(1, 0),
 +						EndContainer(),
 +					EndContainer(),
 +				EndContainer(),
@@ -3630,10 +3698,10 @@ index 0214634..847272a 100644
  				NWidget(WWT_PUSHIMGTEXTBTN, Colours::Orange, WID_SGI_EDIT_SCENARIO), SetToolbarMinimalSize(1), SetSpriteStringTip(SPR_IMG_SMALLMAP, STR_INTRO_SCENARIO_EDITOR, STR_INTRO_TOOLTIP_SCENARIO_EDITOR), SetAlignment({AlignmentH::Start, AlignmentV::Middle}), SetFill(1, 0),
  				NWidget(WWT_PUSHIMGTEXTBTN, Colours::Orange, WID_SGI_HELP), SetToolbarMinimalSize(1), SetSpriteStringTip(SPR_IMG_QUERY, STR_INTRO_HELP, STR_INTRO_TOOLTIP_HELP), SetAlignment({AlignmentH::Start, AlignmentV::Middle}), SetFill(1, 0),
 diff --git a/src/lang/english.txt b/src/lang/english.txt
-index e95dd21..a83e71d 100644
+index e95dd21..1e3ac51 100644
 --- a/src/lang/english.txt
 +++ b/src/lang/english.txt
-@@ -6071,3 +6071,53 @@ STR_BADGE_CONFIG_FILTERS                                        :{WHITE}Badge Fi
+@@ -6071,3 +6071,55 @@ STR_BADGE_CONFIG_FILTERS                                        :{WHITE}Badge Fi
  STR_BADGE_CONFIG_PREVIEW                                        :Preview Image
  STR_BADGE_CONFIG_NAME                                           :Name
  STR_BADGE_FILTER_ANY_LABEL                                      :Any {STRING}
@@ -3652,6 +3720,8 @@ index e95dd21..a83e71d 100644
 +STR_CONTROLS_DETECT_BUTTON                                      :{BLACK}Press Button to Select...
 +STR_CONTROLS_DETECT_BUTTON_TOOLTIP                              :{BLACK}Press any physical button or rear touchpad zone to select it immediately
 +STR_CONTROLS_UNBIND_BUTTON                                      :{BLACK}Unbind
++STR_CONTROLS_HIDE_TOP_TOOLBAR                                   :Hide Top Toolbar (Use Radial Menu)
++STR_CONTROLS_HIDE_TOP_TOOLBAR_TOOLTIP                           :{BLACK}Hide the upper toolbar in-game to free up screen space; re-enable anytime here or from the Radial Menu's Settings/View pages
 +STR_CONTROLS_STICKS_FRAME                                       :Analog Sticks & Sensitivity
 +STR_CONTROLS_LEFT_STICK                                         :Left Analog Stick:
 +STR_CONTROLS_RIGHT_STICK                                        :Right Analog Stick:
@@ -4358,10 +4428,10 @@ index 0000000..5be9270
 +#endif /* RADIAL_MENU_H */
 diff --git a/src/radial_menu_gui.cpp b/src/radial_menu_gui.cpp
 new file mode 100644
-index 0000000..1a2a12b
+index 0000000..1afa951
 --- /dev/null
 +++ b/src/radial_menu_gui.cpp
-@@ -0,0 +1,1286 @@
+@@ -0,0 +1,1588 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -4389,6 +4459,7 @@ index 0000000..1a2a12b
 +#include "framerate_type.h"
 +#include "game/game_gui.hpp"
 +#include "gfx_func.h"
++#include "goal_base.h"
 +#include "goal_gui.h"
 +#include "graph_gui.h"
 +#include "gui.h"
@@ -4415,6 +4486,7 @@ index 0000000..1a2a12b
 +#include "road.h"
 +#include "road_gui.h"
 +#include "screensaver.h"
++#include "screenshot.h"
 +#include "screenshot_gui.h"
 +#include "script/script_gui.h"
 +#include "settings_type.h"
@@ -4422,6 +4494,7 @@ index 0000000..1a2a12b
 +#include "smallmap_gui.h"
 +#include "sound_func.h"
 +#include "spritecache.h"
++#include "story_base.h"
 +#include "strings_func.h"
 +#include "terraform_gui.h"
 +#include "toolbar_gui.h"
@@ -4431,6 +4504,7 @@ index 0000000..1a2a12b
 +#include "viewport_func.h"
 +#include "window_func.h"
 +#include "window_gui.h"
++#include "zoom_func.h"
 +
 +#include "widgets/airport_widget.h"
 +#include "widgets/dock_widget.h"
@@ -4452,6 +4526,9 @@ index 0000000..1a2a12b
 +extern RailType _last_built_railtype;
 +extern RoadType _last_built_roadtype;
 +extern RoadType _last_built_tramtype;
++extern bool _draw_bounding_boxes;
++extern bool _draw_dirty_blocks;
++extern bool _draw_widget_outlines;
 +
 +namespace {
 +
@@ -4473,6 +4550,7 @@ index 0000000..1a2a12b
 +	bool enabled = true;
 +	bool checked = false;     ///< Visual active/toggled indicator (e.g. display options, pause).
 +	bool is_submenu = false;  ///< True if selecting this item pushes a child radial page.
++	bool keep_open = false;   ///< Keep radial menu open after executing (for toggles & repeatable steps).
 +	std::function<RadialMenuPage()> build_submenu{}; ///< Factory for child page (when is_submenu == true).
 +	std::function<void()> on_execute{};              ///< Action invoked (when is_submenu == false).
 +};
@@ -4483,6 +4561,7 @@ index 0000000..1a2a12b
 +	Colours theme_colour = Colours::Brown;
 +	std::vector<RadialMenuItem> items;
 +	size_t selected_index = 0;
++	std::function<RadialMenuPage()> rebuild{}; ///< Optional factory to refresh checkmarks live after a keep_open action.
 +};
 +
 +/* --- Helper utilities for executing toolbar & construction actions cleanly --- */
@@ -4513,13 +4592,13 @@ index 0000000..1a2a12b
 +static std::string ShortenLabel(std::string_view text, size_t max_chars = 11)
 +{
 +	if (text.size() <= max_chars) return std::string{text};
-+	/* Trim on ASCII boundary cleanly (avoid splitting UTF-8 codepoints). */
++	/* Trim on UTF-8 codepoint boundary cleanly. */
 +	size_t n = max_chars;
 +	while (n > 1 && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80) --n;
 +	return std::string{text.substr(0, n)};
 +}
 +
-+static RadialMenuItem MakeLeaf(std::string label, std::string short_label, SpriteID sprite, std::function<void()> fn, bool enabled = true, bool checked = false, PaletteID pal = PAL_NONE)
++static RadialMenuItem MakeLeaf(std::string label, std::string short_label, SpriteID sprite, std::function<void()> fn, bool enabled = true, bool checked = false, PaletteID pal = PAL_NONE, bool keep_open = false)
 +{
 +	RadialMenuItem item{};
 +	item.label = std::move(label);
@@ -4529,8 +4608,14 @@ index 0000000..1a2a12b
 +	item.enabled = enabled;
 +	item.checked = checked;
 +	item.is_submenu = false;
++	item.keep_open = keep_open;
 +	item.on_execute = std::move(fn);
 +	return item;
++}
++
++static RadialMenuItem MakeToggle(std::string label, std::string short_label, SpriteID sprite, bool checked, std::function<void()> fn, bool enabled = true, PaletteID pal = PAL_NONE)
++{
++	return MakeLeaf(std::move(label), std::move(short_label), sprite, std::move(fn), enabled, checked, pal, true);
 +}
 +
 +static RadialMenuItem MakeBranch(std::string label, std::string short_label, SpriteID sprite, std::function<RadialMenuPage()> builder, bool enabled = true, PaletteID pal = PAL_NONE)
@@ -4546,7 +4631,7 @@ index 0000000..1a2a12b
 +	return item;
 +}
 +
-+/* --- Construction tool pages (leaf tools inside each construction toolbar) --- */
++/* --- Construction tool pages (100% of every construction toolbar button) --- */
 +
 +static RadialMenuPage BuildRailToolsPage(RailType rt)
 +{
@@ -4710,12 +4795,23 @@ index 0000000..1a2a12b
 +	page.theme_colour = Colours::DarkGreen;
 +
 +	if (scenario_editor) {
-+		page.items.push_back(MakeLeaf("Land Generation Toolbar", "Terraform", SPR_IMG_LANDSCAPING, []() { ShowEditorTerraformToolbar(); }));
-+		page.items.push_back(MakeLeaf("Plant Trees", "Trees", SPR_IMG_PLANTTREES, []() { ShowBuildTreesToolbar(); }));
-+		page.items.push_back(MakeLeaf("Place Sign", "Sign", SPR_IMG_SIGN, []() { TriggerMainToolbarClick(WID_TE_SIGNS); }));
-+		if (ObjectClass::GetUIClassCount() != 0) {
-+			page.items.push_back(MakeLeaf("Place Object", "Object", SPR_IMG_TRANSMITTER, []() { ShowBuildObjectPicker(); }));
++		auto open_ed_tool = [](WidgetID wid, bool ensure_lowered = true) {
++			ClickToolbarWidget(ShowEditorTerraformToolbar(), wid, ensure_lowered);
++		};
++		page.items.push_back(MakeLeaf("Raise Land", "Raise", SPR_IMG_TERRAFORM_UP, [=]() { open_ed_tool(WID_ETT_RAISE_LAND); }));
++		page.items.push_back(MakeLeaf("Lower Land", "Lower", SPR_IMG_TERRAFORM_DOWN, [=]() { open_ed_tool(WID_ETT_LOWER_LAND); }));
++		page.items.push_back(MakeLeaf("Level Land", "Level", SPR_IMG_LEVEL_LAND, [=]() { open_ed_tool(WID_ETT_LEVEL_LAND); }));
++		page.items.push_back(MakeLeaf("Demolish Area", "Demolish", SPR_IMG_DYNAMITE, [=]() { open_ed_tool(WID_ETT_DEMOLISH); }));
++		page.items.push_back(MakeLeaf("Place Rocky Area", "Rocks", SPR_IMG_ROCKS, [=]() { open_ed_tool(WID_ETT_PLACE_ROCKS); }));
++		page.items.push_back(MakeLeaf("Place Rough Land", "Rough", SPR_IMG_SHOW_COUNTOURS, [=]() { open_ed_tool(WID_ETT_PLACE_ROUGH); }));
++		if (_settings_game.game_creation.landscape == LandscapeType::Tropic) {
++			page.items.push_back(MakeLeaf("Define Desert Area", "Desert", SPR_IMG_DESERT, [=]() { open_ed_tool(WID_ETT_PLACE_DESERT); }));
 +		}
++		page.items.push_back(MakeLeaf("Place Object / Transmitter", "Object", SPR_IMG_TRANSMITTER, [=]() { open_ed_tool(WID_ETT_PLACE_OBJECT, false); }));
++		page.items.push_back(MakeLeaf("Increase Brush Size", "Brush +", SPR_ARROW_UP, [=]() { open_ed_tool(WID_ETT_INCREASE_SIZE, false); }, true, false, PAL_NONE, true));
++		page.items.push_back(MakeLeaf("Decrease Brush Size", "Brush -", SPR_ARROW_DOWN, [=]() { open_ed_tool(WID_ETT_DECREASE_SIZE, false); }, true, false, PAL_NONE, true));
++		page.items.push_back(MakeLeaf("Generate New World", "New World", SPR_IMG_SMALLMAP, [=]() { open_ed_tool(WID_ETT_NEW_SCENARIO, false); }));
++		page.items.push_back(MakeLeaf("Reset Landscape", "Reset", SPR_IMG_DYNAMITE, [=]() { open_ed_tool(WID_ETT_RESET_LANDSCAPE, false); }));
 +		return page;
 +	}
 +
@@ -4776,6 +4872,9 @@ index 0000000..1a2a12b
 +
 +	if (include_mp_controls && _networking) {
 +		page.items.push_back(MakeLeaf("Client List", "Clients", SPR_IMG_COMPANY_GENERAL, []() { ShowClientList(); }));
++		page.items.push_back(MakeLeaf("Multiplayer Chat", "Chat", SPR_IMG_MESSAGES, []() {
++			ShowNetworkChatQueryWindow(NetworkChatDestinationType::Broadcast, 0);
++		}));
 +		if (_local_company != COMPANY_SPECTATOR) {
 +			page.items.push_back(MakeLeaf("Join Spectators", "Spectate", SPR_IMG_COMPANY_GENERAL, []() {
 +				if (_network_server) {
@@ -4895,14 +4994,14 @@ index 0000000..1a2a12b
 +	page.items.push_back(MakeLeaf("Subsidies", "Subsidies", SPR_IMG_SUBSIDIES, []() { ShowSubsidiesList(); }));
 +	page.items.push_back(MakeBranch("Goals", "Goals", SPR_IMG_GOAL, []() {
 +		return BuildCompanyPickerPage("Goals", Colours::Brown, [](CompanyID c) { ShowGoalsList(c); }, true, false);
-+	}));
++	}, Goal::GetNumItems() > 0));
 +	page.items.push_back(MakeBranch("Story Book", "Story", SPR_IMG_STORY_BOOK, []() {
 +		return BuildCompanyPickerPage("Story Book", Colours::Brown, [](CompanyID c) { ShowStoryBook(c); }, true, false);
-+	}));
++	}, StoryPage::GetNumItems() > 0));
 +	return page;
 +}
 +
-+/* --- World & Map page --- */
++/* --- World & Map pages --- */
 +
 +static RadialMenuPage BuildTownsPage()
 +{
@@ -4953,39 +5052,144 @@ index 0000000..1a2a12b
 +	return page;
 +}
 +
-+/* --- View & Display Options page --- */
++/* --- View, Transparency & Display Options pages (100% of ToolbarOptionsClick toggles) --- */
++
++static RadialMenuPage BuildStationDisplayFiltersPage()
++{
++	RadialMenuPage page{};
++	page.title = "Station Names";
++	page.theme_colour = Colours::Grey;
++	page.rebuild = []() { return BuildStationDisplayFiltersPage(); };
++
++	page.items.push_back(MakeToggle("Train Station Names", "Trains", SPR_IMG_TRAINLIST, _facility_display_opt.Test(StationFacility::Train), []() {
++		_facility_display_opt.Flip(StationFacility::Train);
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeToggle("Truck Loading Bay Names", "Trucks", SPR_IMG_TRUCK_BAY, _facility_display_opt.Test(StationFacility::TruckStop), []() {
++		_facility_display_opt.Flip(StationFacility::TruckStop);
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeToggle("Bus Station Names", "Buses", SPR_IMG_BUS_STATION, _facility_display_opt.Test(StationFacility::BusStop), []() {
++		_facility_display_opt.Flip(StationFacility::BusStop);
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeToggle("Dock Names", "Docks", SPR_IMG_SHIP_DOCK, _facility_display_opt.Test(StationFacility::Dock), []() {
++		_facility_display_opt.Flip(StationFacility::Dock);
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeToggle("Airport Names", "Airports", SPR_IMG_AIRPORT, _facility_display_opt.Test(StationFacility::Airport), []() {
++		_facility_display_opt.Flip(StationFacility::Airport);
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeToggle("Ghost Station Names", "Ghost", SPR_IMG_COMPANY_LIST, _facility_display_opt.Test(STATION_FACILITY_GHOST), []() {
++		_facility_display_opt.Flip(STATION_FACILITY_GHOST);
++		MarkWholeScreenDirty();
++	}));
++	return page;
++}
 +
 +static RadialMenuPage BuildDisplayTogglesPage()
 +{
 +	RadialMenuPage page{};
 +	page.title = "Display Options";
 +	page.theme_colour = Colours::Grey;
++	page.rebuild = []() { return BuildDisplayTogglesPage(); };
 +
-+	page.items.push_back(MakeLeaf("Town Names", "Towns", SPR_IMG_TOWN, []() { _display_opt.Flip(DisplayOption::ShowTownNames); MarkWholeScreenDirty(); }, true, _display_opt.Test(DisplayOption::ShowTownNames)));
-+	page.items.push_back(MakeLeaf("Station Names", "Stations", SPR_IMG_COMPANY_LIST, []() { _display_opt.Flip(DisplayOption::ShowStationNames); MarkWholeScreenDirty(); }, true, _display_opt.Test(DisplayOption::ShowStationNames)));
-+	page.items.push_back(MakeLeaf("Waypoint Names", "Waypoints", SPR_IMG_WAYPOINT, []() { _display_opt.Flip(DisplayOption::ShowWaypointNames); MarkWholeScreenDirty(); }, true, _display_opt.Test(DisplayOption::ShowWaypointNames)));
-+	page.items.push_back(MakeLeaf("Signs Displayed", "Signs", SPR_IMG_SIGN, []() { _display_opt.Flip(DisplayOption::ShowSigns); MarkWholeScreenDirty(); }, true, _display_opt.Test(DisplayOption::ShowSigns)));
-+	page.items.push_back(MakeLeaf("Full Animation", "Animation", SPR_IMG_SETTINGS, []() { _display_opt.Flip(DisplayOption::FullAnimation); CheckBlitter(); MarkWholeScreenDirty(); }, true, _display_opt.Test(DisplayOption::FullAnimation)));
-+	page.items.push_back(MakeLeaf("Full Detail", "Detail", SPR_IMG_SETTINGS, []() { _display_opt.Flip(DisplayOption::FullDetail); MarkWholeScreenDirty(); }, true, _display_opt.Test(DisplayOption::FullDetail)));
++	page.items.push_back(MakeToggle("Town Names Displayed", "Towns", SPR_IMG_TOWN, _display_opt.Test(DisplayOption::ShowTownNames), []() {
++		_display_opt.Flip(DisplayOption::ShowTownNames);
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeToggle("Station Names Displayed", "Stations", SPR_IMG_COMPANY_LIST, _display_opt.Test(DisplayOption::ShowStationNames), []() {
++		_display_opt.Flip(DisplayOption::ShowStationNames);
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeBranch("Station Name Filters", "Stn Filter", SPR_IMG_RAIL_STATION, []() {
++		return BuildStationDisplayFiltersPage();
++	}));
++	page.items.push_back(MakeToggle("Waypoint Names Displayed", "Waypoints", SPR_IMG_WAYPOINT, _display_opt.Test(DisplayOption::ShowWaypointNames), []() {
++		_display_opt.Flip(DisplayOption::ShowWaypointNames);
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeToggle("Signs Displayed", "Signs", SPR_IMG_SIGN, _display_opt.Test(DisplayOption::ShowSigns), []() {
++		_display_opt.Flip(DisplayOption::ShowSigns);
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeToggle("Competitor Signs & Names", "Comp.Sign", SPR_IMG_COMPANY_GENERAL, _display_opt.Test(DisplayOption::ShowCompetitorSigns), []() {
++		_display_opt.Flip(DisplayOption::ShowCompetitorSigns);
++		InvalidateWindowClassesData(WindowClass::SignList, -1);
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeToggle("Full Animation", "Animation", SPR_IMG_SETTINGS, _display_opt.Test(DisplayOption::FullAnimation), []() {
++		_display_opt.Flip(DisplayOption::FullAnimation);
++		CheckBlitter();
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeToggle("Full Detail", "Detail", SPR_IMG_SETTINGS, _display_opt.Test(DisplayOption::FullDetail), []() {
++		_display_opt.Flip(DisplayOption::FullDetail);
++		MarkWholeScreenDirty();
++	}));
++	return page;
++}
++
++static RadialMenuPage BuildTransparencyPage()
++{
++	RadialMenuPage page{};
++	page.title = "Transparency";
++	page.theme_colour = Colours::Grey;
++	page.rebuild = []() { return BuildTransparencyPage(); };
++
++	auto flip_transp = [](TransparencyOption opt) {
++		ToggleTransparency(opt);
++		MarkWholeScreenDirty();
++	};
++
++	page.items.push_back(MakeLeaf("Open Transparency Toolbar", "Toolbar", SPR_IMG_SETTINGS, []() { ShowTransparencyToolbar(); }));
++	page.items.push_back(MakeLeaf("Toggle All Transparency", "Toggle All", SPR_IMG_SETTINGS, []() {
++		ResetRestoreAllTransparency();
++		MarkWholeScreenDirty();
++	}, true, _transparency_opt.Any(), PAL_NONE, true));
++	page.items.push_back(MakeToggle("Transparent Signs", "Signs", SPR_IMG_SIGN, IsTransparencySet(TransparencyOption::Signs), [=]() { flip_transp(TransparencyOption::Signs); }));
++	page.items.push_back(MakeToggle("Transparent Trees", "Trees", SPR_IMG_PLANTTREES, IsTransparencySet(TransparencyOption::Trees), [=]() { flip_transp(TransparencyOption::Trees); }));
++	page.items.push_back(MakeToggle("Transparent Town Buildings", "Houses", SPR_IMG_TOWN, IsTransparencySet(TransparencyOption::Houses), [=]() { flip_transp(TransparencyOption::Houses); }));
++	page.items.push_back(MakeToggle("Transparent Industries", "Industries", SPR_IMG_INDUSTRY, IsTransparencySet(TransparencyOption::Industries), [=]() { flip_transp(TransparencyOption::Industries); }));
++	page.items.push_back(MakeToggle("Transparent Company Buildings", "Company", SPR_IMG_COMPANY_LIST, IsTransparencySet(TransparencyOption::Buildings), [=]() { flip_transp(TransparencyOption::Buildings); }));
++	page.items.push_back(MakeToggle("Transparent Bridges", "Bridges", SPR_IMG_BRIDGE, IsTransparencySet(TransparencyOption::Bridges), [=]() { flip_transp(TransparencyOption::Bridges); }));
++	page.items.push_back(MakeToggle("Transparent Objects", "Objects", SPR_IMG_TRANSMITTER, IsTransparencySet(TransparencyOption::Structures), [=]() { flip_transp(TransparencyOption::Structures); }));
++	page.items.push_back(MakeToggle("Transparent Catenary", "Catenary", SPR_IMG_BUILDRAIL, IsTransparencySet(TransparencyOption::Catenary), [=]() { flip_transp(TransparencyOption::Catenary); }));
++	page.items.push_back(MakeToggle("Transparent Loading Text", "Text", SPR_IMG_MESSAGES, IsTransparencySet(TransparencyOption::Text), [=]() { flip_transp(TransparencyOption::Text); }));
 +	return page;
 +}
 +
 +static RadialMenuPage BuildViewCameraPage()
 +{
 +	RadialMenuPage page{};
-+	page.title = "View & Camera";
++	page.title = "View & Display";
 +	page.theme_colour = Colours::Grey;
++	page.rebuild = []() { return BuildViewCameraPage(); };
 +
-+	page.items.push_back(MakeLeaf("Zoom In", "Zoom In", SPR_IMG_ZOOMIN, []() { DoZoomInOutWindow(ZOOM_IN, GetMainWindow()); }));
-+	page.items.push_back(MakeLeaf("Zoom Out", "Zoom Out", SPR_IMG_ZOOMOUT, []() { DoZoomInOutWindow(ZOOM_OUT, GetMainWindow()); }));
-+	page.items.push_back(MakeLeaf("Transparency Options", "Transp.", SPR_IMG_SETTINGS, []() { ShowTransparencyToolbar(); }));
-+	page.items.push_back(MakeLeaf("Transparent Buildings", "Bldgs Tr.", SPR_IMG_TOWN, []() { ToggleTransparency(TransparencyOption::Houses); MarkWholeScreenDirty(); }, true, IsTransparencySet(TransparencyOption::Houses)));
-+	page.items.push_back(MakeLeaf("Transparent Signs", "Signs Tr.", SPR_IMG_SIGN, []() { ToggleTransparency(TransparencyOption::Signs); MarkWholeScreenDirty(); }, true, IsTransparencySet(TransparencyOption::Signs)));
-+	page.items.push_back(MakeBranch("Display Toggles", "Display", SPR_IMG_SETTINGS, []() { return BuildDisplayTogglesPage(); }));
++	page.items.push_back(MakeLeaf("Zoom In", "Zoom In", SPR_IMG_ZOOMIN, []() { DoZoomInOutWindow(ZOOM_IN, GetMainWindow()); }, true, false, PAL_NONE, true));
++	page.items.push_back(MakeLeaf("Zoom Out", "Zoom Out", SPR_IMG_ZOOMOUT, []() { DoZoomInOutWindow(ZOOM_OUT, GetMainWindow()); }, true, false, PAL_NONE, true));
++	page.items.push_back(MakeBranch("Transparency Options", "Transp.", SPR_IMG_SETTINGS, []() { return BuildTransparencyPage(); }));
++	page.items.push_back(MakeBranch("Display Options", "Display", SPR_IMG_TOWN, []() { return BuildDisplayTogglesPage(); }));
++	page.items.push_back(MakeToggle("Transparent Buildings", "Bldgs Tr.", SPR_IMG_TOWN, IsTransparencySet(TransparencyOption::Houses), []() {
++		ToggleTransparency(TransparencyOption::Houses);
++		MarkWholeScreenDirty();
++	}));
++	page.items.push_back(MakeToggle("Transparent Signs", "Signs Tr.", SPR_IMG_SIGN, IsTransparencySet(TransparencyOption::Signs), []() {
++		ToggleTransparency(TransparencyOption::Signs);
++		MarkWholeScreenDirty();
++	}));
++	bool hidden = ControllerManager::Get().GetConfig().hide_top_toolbar;
++	page.items.push_back(MakeToggle(hidden ? "Show Top Toolbar" : "Hide Top Toolbar", "Top Bar", SPR_IMG_SWITCH_TOOLBAR, hidden, []() {
++		ControllerConfig &cfg = ControllerManager::Get().GetConfig();
++		cfg.hide_top_toolbar = !cfg.hide_top_toolbar;
++		ApplyTopToolbarVisibility();
++		SaveControllerToConfig();
++	}));
 +	return page;
 +}
 +
-+/* --- Time, News & Audio page --- */
++/* --- Time, News & Audio pages --- */
 +
 +static RadialMenuPage BuildNewsPage()
 +{
@@ -5004,29 +5208,63 @@ index 0000000..1a2a12b
 +	RadialMenuPage page{};
 +	page.title = "Time & Media";
 +	page.theme_colour = Colours::Grey;
++	page.rebuild = []() { return BuildTimeMediaPage(); };
 +
 +	bool can_pause = !_networking || _network_server;
-+	page.items.push_back(MakeLeaf(_pause_mode.Any() ? "Unpause Game" : "Pause Game", "Pause", SPR_IMG_PAUSE, []() {
++	page.items.push_back(MakeToggle(_pause_mode.Any() ? "Unpause Game" : "Pause Game", "Pause", SPR_IMG_PAUSE, _pause_mode.Any(), []() {
 +		if (!_networking || _network_server) {
 +			if (Command<Commands::Pause>::Post(PauseMode::Normal, _pause_mode.None())) SndConfirmBeep();
 +		}
-+	}, can_pause, _pause_mode.Any()));
++	}, can_pause));
 +
-+	page.items.push_back(MakeLeaf(_game_speed != 100 ? "Normal Speed" : "Fast Forward", "Fast Fwd", SPR_IMG_FASTFORWARD, []() {
++	page.items.push_back(MakeToggle(_game_speed != 100 ? "Normal Speed" : "Fast Forward", "Fast Fwd", SPR_IMG_FASTFORWARD, _game_speed != 100, []() {
 +		if (!_networking) {
 +			ChangeGameSpeed(_game_speed == 100);
 +			SndClickBeep();
 +		}
-+	}, !_networking, _game_speed != 100));
++	}, !_networking));
 +
 +	if (_game_mode != GameMode::Editor) {
 +		page.items.push_back(MakeBranch("News & Messages", "News", SPR_IMG_MESSAGES, []() { return BuildNewsPage(); }));
 +	}
 +	page.items.push_back(MakeLeaf("Sound & Music", "Music", SPR_IMG_MUSIC, []() { ShowMusicWindow(); }));
++	if (_networking) {
++		page.items.push_back(MakeLeaf("Multiplayer Chat", "Chat", SPR_IMG_MESSAGES, []() {
++			ShowNetworkChatQueryWindow(NetworkChatDestinationType::Broadcast, 0);
++		}));
++	}
 +	return page;
 +}
 +
-+/* --- Settings & Help pages --- */
++/* --- Settings, Screenshots, Dev Tools & Help pages --- */
++
++static RadialMenuPage BuildScreenshotsPage()
++{
++	RadialMenuPage page{};
++	page.title = "Screenshots";
++	page.theme_colour = Colours::Grey;
++
++	page.items.push_back(MakeLeaf("Screenshot Window", "Options", SPR_IMG_SAVE, []() { ShowScreenshotWindow(); }));
++	page.items.push_back(MakeLeaf("Viewport Screenshot", "Viewport", SPR_IMG_SMALLMAP, []() { MakeScreenshotWithConfirm(SC_VIEWPORT); }));
++	page.items.push_back(MakeLeaf("Zoomed-In Screenshot", "Zoomed-In", SPR_IMG_ZOOMIN, []() { MakeScreenshotWithConfirm(SC_ZOOMEDIN); }));
++	page.items.push_back(MakeLeaf("Default Zoom Screenshot", "Default", SPR_IMG_ZOOMOUT, []() { MakeScreenshotWithConfirm(SC_DEFAULTZOOM); }));
++	page.items.push_back(MakeLeaf("Giant Whole-Map Screenshot", "Giant Map", SPR_IMG_SMALLMAP, []() { MakeScreenshotWithConfirm(SC_WORLD); }));
++	return page;
++}
++
++static RadialMenuPage BuildDevToolsPage()
++{
++	RadialMenuPage page{};
++	page.title = "NewGRF Dev Tools";
++	page.theme_colour = Colours::Grey;
++	page.rebuild = []() { return BuildDevToolsPage(); };
++
++	page.items.push_back(MakeLeaf("Sprite Aligner", "Sprites", SPR_IMG_SETTINGS, []() { ShowSpriteAlignerWindow(); }));
++	page.items.push_back(MakeToggle("Bounding Boxes", "BBoxes", SPR_IMG_SETTINGS, _draw_bounding_boxes, []() { ToggleBoundingBoxes(); }));
++	page.items.push_back(MakeToggle("Dirty Blocks", "DirtyBlk", SPR_IMG_SETTINGS, _draw_dirty_blocks, []() { ToggleDirtyBlocks(); }));
++	page.items.push_back(MakeToggle("Widget Outlines", "Widgets", SPR_IMG_SETTINGS, _draw_widget_outlines, []() { ToggleWidgetOutlines(); }));
++	return page;
++}
 +
 +static RadialMenuPage BuildHelpPage()
 +{
@@ -5037,17 +5275,14 @@ index 0000000..1a2a12b
 +	WidgetID help_wid = (_game_mode == GameMode::Editor) ? static_cast<WidgetID>(WID_TE_HELP) : static_cast<WidgetID>(WID_TN_HELP);
 +	page.items.push_back(MakeLeaf("Land Area Information", "Land Info", SPR_IMG_QUERY, [help_wid]() { TriggerMainToolbarDropdown(help_wid, 0); }));
 +	page.items.push_back(MakeLeaf("Help & Manuals", "Help", SPR_IMG_QUERY, []() { ShowHelpWindow(); }));
-+	page.items.push_back(MakeLeaf("Screenshot", "Screenshot", SPR_IMG_SAVE, []() { ShowScreenshotWindow(); }));
++	page.items.push_back(MakeBranch("Screenshots", "Screenshot", SPR_IMG_SAVE, []() { return BuildScreenshotsPage(); }));
 +	page.items.push_back(MakeLeaf("Framerate Monitor", "FPS", SPR_IMG_GRAPHS, []() { ShowFramerateWindow(); }));
 +	page.items.push_back(MakeLeaf("Toggle Console", "Console", SPR_IMG_SETTINGS, []() { IConsoleSwitch(); }));
 +	page.items.push_back(MakeLeaf("AI / GameScript Debug", "Script Dbg", SPR_IMG_SETTINGS, []() { ShowScriptDebugWindow(CompanyID::Invalid(), _ctrl_pressed); }));
 +	page.items.push_back(MakeLeaf("Screensaver Mode", "Screensvr", SPR_IMG_SMALLMAP, []() { ToggleScreensaverMode(); }));
 +	page.items.push_back(MakeLeaf("About OpenTTD", "About", SPR_IMG_QUERY, []() { ShowAboutWindow(); }));
 +	if (_settings_client.gui.newgrf_developer_tools) {
-+		page.items.push_back(MakeLeaf("Sprite Aligner", "Sprites", SPR_IMG_SETTINGS, []() { ShowSpriteAlignerWindow(); }));
-+		page.items.push_back(MakeLeaf("Toggle Bounding Boxes", "BBoxes", SPR_IMG_SETTINGS, []() { ToggleBoundingBoxes(); }));
-+		page.items.push_back(MakeLeaf("Toggle Dirty Blocks", "DirtyBlk", SPR_IMG_SETTINGS, []() { ToggleDirtyBlocks(); }));
-+		page.items.push_back(MakeLeaf("Toggle Widget Outlines", "Widgets", SPR_IMG_SETTINGS, []() { ToggleWidgetOutlines(); }));
++		page.items.push_back(MakeBranch("NewGRF Dev Tools", "Dev Tools", SPR_IMG_SETTINGS, []() { return BuildDevToolsPage(); }));
 +	}
 +	return page;
 +}
@@ -5057,9 +5292,17 @@ index 0000000..1a2a12b
 +	RadialMenuPage page{};
 +	page.title = "Settings & Tools";
 +	page.theme_colour = Colours::Grey;
++	page.rebuild = []() { return BuildSettingsPage(); };
 +
 +	page.items.push_back(MakeLeaf("Controls & Touch", "Controls", SPR_IMG_SETTINGS, []() { ShowControllerSettingsWindow(); }));
-+	page.items.push_back(MakeLeaf("Game Options", "Options", SPR_IMG_SETTINGS, []() { ShowGameOptions(); }));
++	bool hidden = ControllerManager::Get().GetConfig().hide_top_toolbar;
++	page.items.push_back(MakeToggle(hidden ? "Show Top Toolbar" : "Hide Top Toolbar", "Top Bar", SPR_IMG_SWITCH_TOOLBAR, hidden, []() {
++		ControllerConfig &cfg = ControllerManager::Get().GetConfig();
++		cfg.hide_top_toolbar = !cfg.hide_top_toolbar;
++		ApplyTopToolbarVisibility();
++		SaveControllerToConfig();
++	}));
++	page.items.push_back(MakeLeaf("Game Options & Settings", "Options", SPR_IMG_SETTINGS, []() { ShowGameOptions(); }));
 +	page.items.push_back(MakeLeaf("NewGRF Settings", "NewGRF", SPR_IMG_SETTINGS, []() {
 +		ShowNewGRFSettings(!_networking && _settings_client.gui.UserIsAllowedToChangeNewGRFs(), true, true, _grfconfig);
 +	}));
@@ -5098,7 +5341,19 @@ index 0000000..1a2a12b
 +	return page;
 +}
 +
-+/* --- Scenario Editor root & subpages --- */
++/* --- Scenario Editor root & subpages (100% of ScenarioEditorToolbarWindow) --- */
++
++static RadialMenuPage BuildEditorTownsPage()
++{
++	RadialMenuPage page{};
++	page.title = "Editor Towns";
++	page.theme_colour = Colours::DarkGreen;
++
++	page.items.push_back(MakeLeaf("Found / Generate Town", "New Town", SPR_IMG_TOWN, []() { ShowFoundTownWindow(); }));
++	page.items.push_back(MakeLeaf("Place House", "House", SPR_IMG_TOWN, []() { ShowBuildHousePicker(nullptr); }));
++	page.items.push_back(MakeLeaf("Town Directory", "Directory", SPR_IMG_TOWN, []() { ShowTownDirectory(); }));
++	return page;
++}
 +
 +static RadialMenuPage BuildEditorBuildPage()
 +{
@@ -5109,13 +5364,14 @@ index 0000000..1a2a12b
 +	bool has_roads = GetRoadTypes(true).Any(GetMaskForRoadTramType(RoadTramType::Road));
 +	bool has_trams = GetRoadTypes(true).Any(GetMaskForRoadTramType(RoadTramType::Tram));
 +
-+	page.items.push_back(MakeBranch("Landscape & Trees", "Landscape", SPR_IMG_LANDSCAPING, []() { return BuildLandscapingToolsPage(true); }));
++	page.items.push_back(MakeBranch("Landscape Generation", "Landscape", SPR_IMG_LANDSCAPING, []() { return BuildLandscapingToolsPage(true); }));
 +	page.items.push_back(MakeBranch("Road Construction", "Road", SPR_IMG_BUILDROAD, []() { return BuildRoadTypesOrToolsPage(RoadTramType::Road, true); }, has_roads));
 +	page.items.push_back(MakeBranch("Tram Construction", "Tram", SPR_IMG_BUILDTRAMS, []() { return BuildRoadTypesOrToolsPage(RoadTramType::Tram, true); }, has_trams));
 +	page.items.push_back(MakeBranch("Waterways & Rivers", "Water", SPR_IMG_BUILDWATER, []() { return BuildWaterToolsPage(true); }));
-+	page.items.push_back(MakeLeaf("Build Town", "New Town", SPR_IMG_TOWN, []() { ShowFoundTownWindow(); }));
-+	page.items.push_back(MakeLeaf("Place House", "House", SPR_IMG_TOWN, []() { ShowBuildHousePicker(nullptr); }));
++	page.items.push_back(MakeBranch("Towns & Houses", "Towns", SPR_IMG_TOWN, []() { return BuildEditorTownsPage(); }));
 +	page.items.push_back(MakeLeaf("Fund / Build Industry", "Industry", SPR_IMG_INDUSTRY, []() { ShowBuildIndustryWindow(); }));
++	page.items.push_back(MakeLeaf("Plant Trees", "Trees", SPR_IMG_PLANTTREES, []() { ShowBuildTreesToolbar(); }));
++	page.items.push_back(MakeLeaf("Place Sign", "Sign", SPR_IMG_SIGN, []() { TriggerMainToolbarClick(WID_TE_SIGNS); }));
 +	return page;
 +}
 +
@@ -5130,13 +5386,13 @@ index 0000000..1a2a12b
 +	page.items.push_back(MakeLeaf("Sign List", "Signs", SPR_IMG_SIGN, []() { ShowSignList(); }));
 +	page.items.push_back(MakeLeaf("Town Directory", "Towns", SPR_IMG_TOWN, []() { ShowTownDirectory(); }));
 +	page.items.push_back(MakeLeaf("Industry Directory", "Industries", SPR_IMG_INDUSTRY, []() { ShowIndustryDirectory(); }));
-+	page.items.push_back(MakeLeaf("Starting Year -1", "Year -1", SPR_ARROW_DOWN, []() { TriggerMainToolbarClick(WID_TE_DATE_BACKWARD); }));
-+	page.items.push_back(MakeLeaf("Starting Year +1", "Year +1", SPR_ARROW_UP, []() { TriggerMainToolbarClick(WID_TE_DATE_FORWARD); }));
++	page.items.push_back(MakeLeaf("Starting Year -1", "Year -1", SPR_ARROW_DOWN, []() { TriggerMainToolbarClick(WID_TE_DATE_BACKWARD); }, true, false, PAL_NONE, true));
++	page.items.push_back(MakeLeaf("Starting Year +1", "Year +1", SPR_ARROW_UP, []() { TriggerMainToolbarClick(WID_TE_DATE_FORWARD); }, true, false, PAL_NONE, true));
 +	page.items.push_back(MakeLeaf("Set Starting Year", "Set Year", SPR_IMG_SETTINGS, []() { TriggerMainToolbarClick(WID_TE_DATE); }));
 +	return page;
 +}
 +
-+/* --- Root page (maps the entire upper toolbar cleanly into 8 balanced categories) --- */
++/* --- Root page (maps 100% of the upper toolbar into balanced categories) --- */
 +
 +static RadialMenuPage BuildRootPage()
 +{
@@ -5147,7 +5403,7 @@ index 0000000..1a2a12b
 +		page.title = "Scenario Toolbar";
 +		page.items.push_back(MakeBranch("Build & Landscape", "Build", SPR_IMG_LANDSCAPING, []() { return BuildEditorBuildPage(); }));
 +		page.items.push_back(MakeBranch("World & Date", "World", SPR_IMG_SMALLMAP, []() { return BuildEditorWorldPage(); }));
-+		page.items.push_back(MakeBranch("View & Camera", "View", SPR_IMG_ZOOMIN, []() { return BuildViewCameraPage(); }));
++		page.items.push_back(MakeBranch("View & Display", "View", SPR_IMG_ZOOMIN, []() { return BuildViewCameraPage(); }));
 +		page.items.push_back(MakeBranch("Time & Media", "Time", SPR_IMG_PAUSE, []() { return BuildTimeMediaPage(); }));
 +		page.items.push_back(MakeBranch("Settings & Help", "Settings", SPR_IMG_SETTINGS, []() { return BuildSettingsPage(); }));
 +		page.items.push_back(MakeBranch("Save & Exit", "File", SPR_IMG_SAVE, []() { return BuildSaveExitPage(); }));
@@ -5159,7 +5415,7 @@ index 0000000..1a2a12b
 +	page.items.push_back(MakeBranch("Vehicles & Stations", "Vehicles", SPR_IMG_TRAINLIST, []() { return BuildVehiclesPage(); }));
 +	page.items.push_back(MakeBranch("Company & Economy", "Economy", SPR_IMG_COMPANY_FINANCE, []() { return BuildCompanyEconomyPage(); }));
 +	page.items.push_back(MakeBranch("World & Map", "World", SPR_IMG_SMALLMAP, []() { return BuildWorldMapPage(); }));
-+	page.items.push_back(MakeBranch("View & Camera", "View", SPR_IMG_ZOOMIN, []() { return BuildViewCameraPage(); }));
++	page.items.push_back(MakeBranch("View & Display", "View", SPR_IMG_ZOOMIN, []() { return BuildViewCameraPage(); }));
 +	page.items.push_back(MakeBranch("Time & Media", "Time", SPR_IMG_PAUSE, []() { return BuildTimeMediaPage(); }));
 +	page.items.push_back(MakeBranch("Settings & Help", "Settings", SPR_IMG_SETTINGS, []() { return BuildSettingsPage(); }));
 +	page.items.push_back(MakeBranch("Save & Exit", "File", SPR_IMG_SAVE, []() { return BuildSaveExitPage(); }));
@@ -5284,13 +5540,52 @@ index 0000000..1a2a12b
 +	}
 +}
 +
-+static constexpr int RADIAL_SIZE = 440;
-+static constexpr int RADIAL_CENTER = RADIAL_SIZE / 2;
-+static constexpr int RADIAL_OUTER_R = 202;
-+static constexpr int RADIAL_INNER_R = 80;
++/** Dynamic GUI-scaled & screen-clamped geometry for the radial wheel. */
++struct RadialMetrics {
++	int size = 400;
++	int cx = 200;
++	int cy = 200;
++	int outer_r = 186;
++	int inner_r = 78;
++	int rim_t = 3;
++	int shadow_off = 3;
++};
++
++static int ComputeRadialWindowSize()
++{
++	/* Scale cleanly with OpenTTD's GUI scale setting (_gui_scale / ScaleGUITrad) while
++	 * always fitting comfortably inside the live display (e.g. 960x544 on PS Vita). */
++	int margin = std::max(6, ScaleGUITrad(8));
++	int max_dim = std::max(220, std::min(_screen.width, _screen.height) - margin * 2);
++	int desired = ScaleGUITrad(400);
++	int size = Clamp(desired, 220, max_dim);
++	return size & ~1;
++}
++
++static RadialMetrics ComputeRadialMetrics(int win_w, int win_h)
++{
++	RadialMetrics m{};
++	m.size = std::min(win_w, win_h);
++	m.cx = win_w / 2;
++	m.cy = win_h / 2;
++	m.rim_t = Clamp(ScaleGUITrad(3), 2, 5);
++	m.shadow_off = Clamp(ScaleGUITrad(3), 2, 5);
++
++	int edge_pad = m.rim_t + m.shadow_off + std::max(4, ScaleGUITrad(4));
++	m.outer_r = std::max(72, (m.size / 2) - edge_pad);
++
++	int small_h = GetCharacterHeight(FontSize::Small);
++	int normal_h = GetCharacterHeight(FontSize::Normal);
++	int gap = std::max(2, ScaleGUITrad(2));
++	int hub_content_h = 3 * small_h + 2 * normal_h + 4 * gap;
++	int min_hub_r = (hub_content_h / 2) + std::max(8, ScaleGUITrad(8));
++	int target_hub_r = std::max((m.outer_r * 41) / 100, min_hub_r);
++	m.inner_r = Clamp(target_hub_r, m.outer_r / 3, (m.outer_r * 52) / 100);
++	return m;
++}
 +
 +static constexpr std::initializer_list<NWidgetPart> _nested_radial_menu_widgets = {
-+	NWidget(WWT_EMPTY, Colours::Invalid, WID_RM_CANVAS), SetMinimalSize(RADIAL_SIZE, RADIAL_SIZE),
++	NWidget(WWT_EMPTY, Colours::Invalid, WID_RM_CANVAS), SetMinimalSize(0, 0),
 +};
 +
 +static WindowDesc _radial_menu_desc(
@@ -5309,12 +5604,43 @@ index 0000000..1a2a12b
 +	RadialMenuPage &CurrentPage() { return this->stack.back(); }
 +	const RadialMenuPage &CurrentPage() const { return this->stack.back(); }
 +
++	void CenterOnScreen()
++	{
++		this->left = std::max(0, (_screen.width - this->width) / 2);
++		this->top = std::max(0, (_screen.height - this->height) / 2);
++	}
++
 +public:
 +	RadialMenuWindow() : Window(_radial_menu_desc)
 +	{
 +		this->stack.push_back(BuildRootPage());
 +		this->InitNested(0);
 +		this->flags.Reset(WindowFlag::WhiteBorder);
++		this->flags.Set(WindowFlag::Centred);
++		this->CenterOnScreen();
++		this->SetDirty();
++	}
++
++	void UpdateWidgetSize(WidgetID widget, Dimension &size, [[maybe_unused]] const Dimension &padding, [[maybe_unused]] Dimension &fill, [[maybe_unused]] Dimension &resize) override
++	{
++		if (widget == WID_RM_CANVAS) {
++			uint sz = static_cast<uint>(ComputeRadialWindowSize());
++			size.width = sz;
++			size.height = sz;
++		}
++	}
++
++	void FindWindowPlacementAndResize(int, int, bool allow_resize) override
++	{
++		int sz = ComputeRadialWindowSize();
++		Window::FindWindowPlacementAndResize(sz, sz, allow_resize);
++		this->CenterOnScreen();
++		this->SetDirty();
++	}
++
++	void OnResize() override
++	{
++		this->CenterOnScreen();
 +	}
 +
 +	void UpdateStick(float raw_x, float raw_y, uint8_t deadzone_percent, bool invert_y)
@@ -5384,7 +5710,26 @@ index 0000000..1a2a12b
 +		}
 +
 +		auto action = item.on_execute;
++		bool keep_open = item.keep_open;
++		size_t prev_sel = page.selected_index;
++		auto rebuild = page.rebuild;
++
 +		SndClickBeep();
++		if (keep_open) {
++			if (action) action();
++			if (FindWindowById(WindowClass::RadialMenu, 0) == this && !this->stack.empty()) {
++				if (rebuild) {
++					RadialMenuPage refreshed = rebuild();
++					if (!refreshed.items.empty()) {
++						refreshed.selected_index = std::min(prev_sel, refreshed.items.size() - 1);
++						this->stack.back() = std::move(refreshed);
++					}
++				}
++				this->SetDirty();
++			}
++			return;
++		}
++
 +		this->Close();
 +		if (action) action();
 +	}
@@ -5403,15 +5748,16 @@ index 0000000..1a2a12b
 +	void OnClick(Point pt, WidgetID, int) override
 +	{
 +		if (this->stack.empty()) return;
-+		int dx = pt.x - RADIAL_CENTER;
-+		int dy = pt.y - RADIAL_CENTER;
++		const RadialMetrics m = ComputeRadialMetrics(this->width, this->height);
++		int dx = pt.x - m.cx;
++		int dy = pt.y - m.cy;
 +		int dist_sq = dx * dx + dy * dy;
 +
-+		if (dist_sq <= RADIAL_INNER_R * RADIAL_INNER_R) {
++		if (dist_sq <= m.inner_r * m.inner_r) {
 +			this->Back();
 +			return;
 +		}
-+		if (dist_sq > RADIAL_OUTER_R * RADIAL_OUTER_R) {
++		if (dist_sq > m.outer_r * m.outer_r) {
 +			this->Close();
 +			return;
 +		}
@@ -5428,12 +5774,16 @@ index 0000000..1a2a12b
 +		if (this->stack.empty()) return;
 +		const RadialMenuPage &page = this->CurrentPage();
 +		const size_t n = page.items.size();
++		const RadialMetrics m = ComputeRadialMetrics(this->width, this->height);
 +
-+		const int cx = RADIAL_CENTER;
-+		const int cy = RADIAL_CENTER;
++		const int cx = m.cx;
++		const int cy = m.cy;
++		const int outer_r = m.outer_r;
++		const int inner_r = m.inner_r;
++		const int rim_t = m.rim_t;
 +
 +		/* 1. Soft translucent OpenTTD drop-shadow halo directly over the live map. */
-+		FillFilledCircle(cx + 3, cy + 3, RADIAL_OUTER_R + 5, PALETTE_TO_TRANSPARENT, FillRectMode::Recolour);
++		FillFilledCircle(cx + m.shadow_off, cy + m.shadow_off, outer_r + rim_t + 2, PALETTE_TO_TRANSPARENT, FillRectMode::Recolour);
 +
 +		/* 2. Crisp dark outer outline and 3D OpenTTD beveled outer rim. */
 +		PixelColour dark_outline = PC_BLACK;
@@ -5441,21 +5791,22 @@ index 0000000..1a2a12b
 +		PixelColour ring_light = GetColourGradient(page.theme_colour, Shade::Lightest);
 +		PixelColour ring_dark = GetColourGradient(page.theme_colour, Shade::Darkest);
 +
-+		for (int dy = -(RADIAL_OUTER_R + 4); dy <= (RADIAL_OUTER_R + 4); ++dy) {
-+			FillAnnulusSpan(cx, cy, dy, RADIAL_INNER_R - 2, RADIAL_OUTER_R + 4, dark_outline);
++		const int outline_r = outer_r + rim_t + 1;
++		for (int dy = -outline_r; dy <= outline_r; ++dy) {
++			FillAnnulusSpan(cx, cy, dy, std::max(0, inner_r - 2), outline_r, dark_outline);
 +		}
-+		DrawBeveledCircleRim(cx, cy, RADIAL_OUTER_R + 3, 3, ring_light, ring_dark);
++		DrawBeveledCircleRim(cx, cy, outer_r + rim_t, rim_t, ring_light, ring_dark);
 +
 +		/* 3. Main ring background fill in authentic OpenTTD toolbar colour. */
-+		for (int dy = -RADIAL_OUTER_R; dy <= RADIAL_OUTER_R; ++dy) {
-+			FillAnnulusSpan(cx, cy, dy, RADIAL_INNER_R, RADIAL_OUTER_R, ring_bg);
++		for (int dy = -outer_r; dy <= outer_r; ++dy) {
++			FillAnnulusSpan(cx, cy, dy, inner_r, outer_r, ring_bg);
 +		}
 +
 +		/* 4. Disabled wedges muted darker, selected wedge highlighted in bright OpenTTD orange/gold. */
 +		PixelColour disabled_col = GetColourGradient(Colours::Grey, Shade::Darkest);
 +		for (size_t i = 0; i < n; ++i) {
 +			if (!page.items[i].enabled) {
-+				FillRadialWedge(cx, cy, RADIAL_INNER_R, RADIAL_OUTER_R, i, n, disabled_col);
++				FillRadialWedge(cx, cy, inner_r, outer_r, i, n, disabled_col);
 +			}
 +		}
 +
@@ -5464,7 +5815,7 @@ index 0000000..1a2a12b
 +			PixelColour sel_col = sel_enabled
 +				? GetColourGradient(Colours::Orange, Shade::Normal)
 +				: GetColourGradient(Colours::Grey, Shade::Dark);
-+			FillRadialWedge(cx, cy, RADIAL_INNER_R, RADIAL_OUTER_R, page.selected_index, n, sel_col);
++			FillRadialWedge(cx, cy, inner_r, outer_r, page.selected_index, n, sel_col);
 +		}
 +
 +		/* 5. Crisp radial divider lines between wedges. */
@@ -5474,21 +5825,32 @@ index 0000000..1a2a12b
 +				double a = -RADIAL_PI * 0.5 + step * static_cast<double>(i) - step * 0.5;
 +				double ca = std::cos(a);
 +				double sa = std::sin(a);
-+				int x0 = cx + static_cast<int>(std::lround(ca * RADIAL_INNER_R));
-+				int y0 = cy + static_cast<int>(std::lround(sa * RADIAL_INNER_R));
-+				int x1 = cx + static_cast<int>(std::lround(ca * RADIAL_OUTER_R));
-+				int y1 = cy + static_cast<int>(std::lround(sa * RADIAL_OUTER_R));
-+				GfxDrawLine(x0, y0, x1, y1, ring_dark, 2);
++				int x0 = cx + static_cast<int>(std::lround(ca * inner_r));
++				int y0 = cy + static_cast<int>(std::lround(sa * inner_r));
++				int x1 = cx + static_cast<int>(std::lround(ca * outer_r));
++				int y1 = cy + static_cast<int>(std::lround(sa * outer_r));
++				GfxDrawLine(x0, y0, x1, y1, ring_dark, std::max(2, ScaleGUITrad(2)));
 +				GfxDrawLine(x0, y0, x1, y1, PC_BLACK, 1);
 +			}
 +		}
 +
-+		/* 6. Per-slice OpenTTD framed icon badges + compact labels. */
-+		const bool compact_ring = (n > 10);
-+		const int icon_radius = compact_ring ? 146 : 138;
-+		const int badge_w = compact_ring ? 32 : 38;
-+		const int badge_h = compact_ring ? 28 : 30;
++		/* 6. Per-slice GUI-scaled OpenTTD framed icon badges + compact labels. */
++		const int band = outer_r - inner_r;
 +		const int small_line_h = GetCharacterHeight(FontSize::Small);
++		const int normal_line_h = GetCharacterHeight(FontSize::Normal);
++		const int base_icon_r = inner_r + band / 2;
++		const double chord = (n > 1)
++			? (2.0 * static_cast<double>(base_icon_r) * std::sin(RADIAL_PI / static_cast<double>(n)))
++			: static_cast<double>(band);
++
++		const bool show_labels = (n <= 10) && (band >= ScaleGUITrad(44) + small_line_h) && (chord >= static_cast<double>(ScaleGUITrad(44)));
++		const int icon_radius = inner_r + (band * (show_labels ? 48 : 51)) / 100;
++		const int max_badge_w = std::max(ScaleGUITrad(22), static_cast<int>(chord * 0.78));
++		const int max_badge_h = std::max(ScaleGUITrad(20), band - (show_labels ? (small_line_h + ScaleGUITrad(12)) : ScaleGUITrad(10)));
++		const int badge_w = std::min(ScaleGUITrad(show_labels ? 36 : 30), max_badge_w);
++		const int badge_h = std::min(ScaleGUITrad(show_labels ? 28 : 26), max_badge_h);
++		const int label_half_w = std::max(ScaleGUITrad(26), std::min(ScaleGUITrad(46), static_cast<int>(chord * 0.46)));
++		const int pip_sz = std::max(3, ScaleGUITrad(3));
 +
 +		for (size_t i = 0; i < n; ++i) {
 +			const RadialMenuItem &item = page.items[i];
@@ -5497,7 +5859,7 @@ index 0000000..1a2a12b
 +
 +			int ix = cx + static_cast<int>(std::lround(std::cos(a) * icon_radius));
 +			int iy = cy + static_cast<int>(std::lround(std::sin(a) * icon_radius));
-+			if (!compact_ring) iy -= 6;
++			if (show_labels) iy -= (small_line_h + ScaleGUITrad(2)) / 2;
 +
 +			Rect badge{ ix - badge_w / 2, iy - badge_h / 2, ix + badge_w / 2, iy + badge_h / 2 };
 +			Colours badge_col = !item.enabled
@@ -5507,68 +5869,78 @@ index 0000000..1a2a12b
 +			DrawFrameRect(badge, badge_col, ff);
 +
 +			if (item.sprite != SPR_EMPTY) {
-+				Point offset{};
-+				Dimension dim = GetSpriteSize(item.sprite, &offset, ZoomLevel::Normal);
-+				int sx = ix - static_cast<int>(dim.width) / 2 - offset.x;
-+				int sy = iy - static_cast<int>(dim.height) / 2 - offset.y;
-+				DrawSprite(item.sprite, item.pal, sx, sy, nullptr, ZoomLevel::Normal);
++				DrawSpriteIgnorePadding(item.sprite, item.pal, badge.Shrink(std::max(1, ScaleGUITrad(2))), {AlignmentH::Centre, AlignmentV::Middle});
 +			}
 +
 +			/* Small OpenTTD indicator pip for submenus (top-right corner of badge). */
 +			if (item.is_submenu && item.enabled) {
-+				GfxFillRect(badge.right - 5, badge.top + 2, badge.right - 2, badge.top + 5, is_selected ? PC_BLACK : PC_YELLOW);
++				GfxFillRect(badge.right - pip_sz - 2, badge.top + 2, badge.right - 2, badge.top + 2 + pip_sz, is_selected ? PC_BLACK : PC_YELLOW);
 +			}
 +
-+			if (!compact_ring && !item.short_label.empty()) {
++			if (show_labels && !item.short_label.empty()) {
 +				TextColour tc = !item.enabled ? TextColour::Grey : (is_selected ? TextColour::Black : TextColour::White);
 +				std::string txt = item.is_submenu ? fmt::format("{} >", item.short_label) : item.short_label;
-+				int text_y = badge.bottom + 2;
-+				DrawString(ix - 38, ix + 38, text_y, txt, tc, AlignmentH::Centre, false, FontSize::Small);
++				int text_y = badge.bottom + std::max(1, ScaleGUITrad(2));
++				DrawString(ix - label_half_w, ix + label_half_w, text_y, txt, tc, AlignmentH::Centre, false, FontSize::Small);
 +			}
 +		}
 +
 +		/* 7. Center Hub (classic OpenTTD beveled circular panel). */
-+		FillFilledCircle(cx, cy, RADIAL_INNER_R + 2, PC_BLACK);
-+		DrawBeveledCircleRim(cx, cy, RADIAL_INNER_R + 1, 3, GetColourGradient(Colours::Grey, Shade::Lightest), GetColourGradient(Colours::Grey, Shade::Darkest));
-+		FillFilledCircle(cx, cy, RADIAL_INNER_R - 2, GetColourGradient(Colours::Grey, Shade::Dark));
-+		FillFilledCircle(cx, cy, RADIAL_INNER_R - 4, GetColourGradient(Colours::DarkBlue, Shade::Darkest));
++		FillFilledCircle(cx, cy, inner_r + 2, PC_BLACK);
++		DrawBeveledCircleRim(cx, cy, inner_r + 1, rim_t, GetColourGradient(Colours::Grey, Shade::Lightest), GetColourGradient(Colours::Grey, Shade::Darkest));
++		FillFilledCircle(cx, cy, std::max(0, inner_r - rim_t + 1), GetColourGradient(Colours::Grey, Shade::Dark));
++		FillFilledCircle(cx, cy, std::max(0, inner_r - rim_t - 1), GetColourGradient(Colours::DarkBlue, Shade::Darkest));
 +
 +		/* Directional pointer indicator on hub rim pointing toward the active slice / stick angle. */
 +		if (n > 0) {
 +			double ptr_a = this->aim_active
 +				? std::atan2(static_cast<double>(this->aim_y), static_cast<double>(this->aim_x))
 +				: (-RADIAL_PI * 0.5 + (RADIAL_TWO_PI * static_cast<double>(page.selected_index)) / static_cast<double>(n));
-+			int px = cx + static_cast<int>(std::lround(std::cos(ptr_a) * (RADIAL_INNER_R - 4)));
-+			int py = cy + static_cast<int>(std::lround(std::sin(ptr_a) * (RADIAL_INNER_R - 4)));
-+			FillFilledCircle(px, py, 5, PC_BLACK);
-+			FillFilledCircle(px, py, 3, PC_YELLOW);
++			int ptr_r = std::max(0, inner_r - rim_t - 1);
++			int px = cx + static_cast<int>(std::lround(std::cos(ptr_a) * ptr_r));
++			int py = cy + static_cast<int>(std::lround(std::sin(ptr_a) * ptr_r));
++			int dot_outer = std::max(4, ScaleGUITrad(5));
++			int dot_inner = std::max(2, ScaleGUITrad(3));
++			FillFilledCircle(px, py, dot_outer, PC_BLACK);
++			FillFilledCircle(px, py, dot_inner, PC_YELLOW);
 +		}
 +
-+		/* Hub text: breadcrumb/title, highlighted item full name, and [X]/[O] button hints. */
-+		const int hub_left = cx - RADIAL_INNER_R + 12;
-+		const int hub_right = cx + RADIAL_INNER_R - 12;
++		/* Hub text stacked symmetrically around (cx, cy) using scaled font metrics. */
++		const int hub_half_w = std::max(24, (inner_r * 78) / 100);
++		const int hub_left = cx - hub_half_w;
++		const int hub_right = cx + hub_half_w;
++		const int vgap = std::max(2, ScaleGUITrad(2));
++		const int label_box_h = normal_line_h * 2 + vgap;
++		const int total_hub_h = small_line_h + vgap + label_box_h + vgap + small_line_h + vgap + small_line_h;
++		const int top_y = cy - total_hub_h / 2;
 +
 +		/* Breadcrumb depth indicator & page title */
 +		std::string header = (this->stack.size() > 1)
 +			? fmt::format("< {}", page.title)
 +			: page.title;
-+		DrawString(hub_left, hub_right, cy - 48, header, TextColour::Gold, AlignmentH::Centre, false, FontSize::Small);
++		DrawString(hub_left, hub_right, top_y, header, TextColour::Gold, AlignmentH::Centre, false, FontSize::Small);
++
++		const int label_top = top_y + small_line_h + vgap;
++		const int label_bottom = label_top + label_box_h;
++		const int confirm_y = label_bottom + vgap;
++		const int back_y = confirm_y + small_line_h + vgap;
 +
 +		/* Selected entry full name */
 +		if (page.selected_index < n) {
 +			const RadialMenuItem &sel = page.items[page.selected_index];
 +			TextColour label_col = sel.enabled ? TextColour::White : TextColour::Grey;
-+			Rect label_rect{ hub_left, cy - 30, hub_right, cy + 16 };
++			Rect label_rect{ hub_left, label_top, hub_right, label_bottom };
 +			DrawStringMultiLine(label_rect, sel.label, label_col, {AlignmentH::Centre, AlignmentV::Middle}, false, FontSize::Normal);
 +
 +			std::string confirm_hint = !sel.enabled
 +				? "Unavailable"
-+				: (sel.is_submenu ? "[X] Open" : "[X] Select");
-+			DrawString(hub_left, hub_right, cy + 22, confirm_hint, sel.enabled ? TextColour::LightBlue : TextColour::Grey, AlignmentH::Centre, false, FontSize::Small);
++				: (sel.is_submenu ? "[X] Open" : (sel.keep_open ? (sel.checked ? "[X] On" : "[X] Toggle") : "[X] Select"));
++			TextColour hint_col = !sel.enabled ? TextColour::Grey : (sel.checked ? TextColour::Green : TextColour::LightBlue);
++			DrawString(hub_left, hub_right, confirm_y, confirm_hint, hint_col, AlignmentH::Centre, false, FontSize::Small);
 +		}
 +
 +		std::string back_hint = (this->stack.size() > 1) ? "[O] Back" : "[O] Close";
-+		DrawString(hub_left, hub_right, cy + 22 + small_line_h + 2, back_hint, TextColour::Silver, AlignmentH::Centre, false, FontSize::Small);
++		DrawString(hub_left, hub_right, back_y, back_hint, TextColour::Silver, AlignmentH::Centre, false, FontSize::Small);
 +	}
 +};
 +
@@ -5836,10 +6208,10 @@ index 32715c4..4bafb08 100644
      history_func.cpp
 diff --git a/src/tests/controller.cpp b/src/tests/controller.cpp
 new file mode 100644
-index 0000000..fa6f977
+index 0000000..445ff69
 --- /dev/null
 +++ b/src/tests/controller.cpp
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,147 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -5880,6 +6252,9 @@ index 0000000..fa6f977
 +	CHECK(cfg.GetBinding(ControllerButton::RearTopRight) == ControllerAction::None);
 +	CHECK(cfg.GetBinding(ControllerButton::RearBottomLeft) == ControllerAction::None);
 +	CHECK(cfg.GetBinding(ControllerButton::RearBottomRight) == ControllerAction::None);
++
++	/* Top toolbar is visible by default until user opts to hide it */
++	CHECK(cfg.hide_top_toolbar == false);
 +}
 +
 +TEST_CASE("ControllerConfig INI save and load round-trip")
@@ -5905,6 +6280,7 @@ index 0000000..fa6f977
 +	orig.front_touch_pinch_zoom = false;
 +	orig.rear_touch_mode = RearTouchMode::Zones4;
 +	orig.rear_touch_sensitivity = 140;
++	orig.hide_top_toolbar = true;
 +
 +	IniFile ini{};
 +	orig.Save(ini);
@@ -5932,6 +6308,7 @@ index 0000000..fa6f977
 +	CHECK(loaded.front_touch_pinch_zoom == false);
 +	CHECK(loaded.rear_touch_mode == RearTouchMode::Zones4);
 +	CHECK(loaded.rear_touch_sensitivity == 140);
++	CHECK(loaded.hide_top_toolbar == true);
 +}
 +
 +TEST_CASE("ControllerConfig rear touch 4-zone hit testing")
@@ -6433,10 +6810,10 @@ index a69f7e7..5c5c96c 100644
      dock_widget.h
 diff --git a/src/widgets/controller_widget.h b/src/widgets/controller_widget.h
 new file mode 100644
-index 0000000..d719932
+index 0000000..e94f7c7
 --- /dev/null
 +++ b/src/widgets/controller_widget.h
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,74 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -6464,6 +6841,8 @@ index 0000000..d719932
 +	WID_CS_ACTION_DROPDOWN,        ///< Dropdown to pick the action bound to the selected button.
 +	WID_CS_DETECT_BUTTON,          ///< Interactive press-button capture toggle.
 +	WID_CS_UNBIND_BUTTON,          ///< Unbind selected button.
++	WID_CS_HIDE_TOP_TOOLBAR,       ///< Toggle hiding the top main toolbar in gameplay.
++	WID_CS_HIDE_TOP_TOOLBAR_TEXT,  ///< Label for Hide Top Toolbar toggle.
 +
 +	/* Sticks tab */
 +	WID_CS_LEFT_STICK_DROPDOWN,    ///< Left stick mode dropdown.
@@ -6522,10 +6901,28 @@ index 6d44340..87bb362 100644
  	WID_SGI_HELP,                  ///< Help and manuals button.
  	WID_SGI_CONTENT_DOWNLOAD,      ///< Content Download button.
 diff --git a/src/window.cpp b/src/window.cpp
-index b4f399d..79ae99f 100644
+index b4f399d..b8546c7 100644
 --- a/src/window.cpp
 +++ b/src/window.cpp
-@@ -896,6 +896,7 @@ static void DrawOverlappedWindow(Window *w, int left, int top, int right, int bo
+@@ -28,6 +28,7 @@
+ #include "ini_type.h"
+ #include "newgrf_debug.h"
+ #include "hotkeys.h"
++#include "controller.h"
+ #include "toolbar_gui.h"
+ #include "statusbar_gui.h"
+ #include "error.h"
+@@ -863,6 +864,9 @@ static void DispatchMouseWheelEvent(Window *w, NWidgetCore *nwid, int wheel)
+  */
+ static bool MayBeShown(const Window *w)
+ {
++	/* Optionally hide the top toolbar during gameplay when the user relies on the radial menu. */
++	if (w->window_class == WindowClass::MainToolbar && IsMainToolbarHidden()) return false;
++
+ 	/* If we're not modal, everything is okay. */
+ 	if (!HasModalProgress()) return true;
+ 
+@@ -896,6 +900,7 @@ static void DrawOverlappedWindow(Window *w, int left, int top, int right, int bo
  	for (; !it.IsEnd(); ++it) {
  		const Window *v = *it;
  		if (MayBeShown(v) &&
@@ -6533,7 +6930,7 @@ index b4f399d..79ae99f 100644
  				right > v->left &&
  				bottom > v->top &&
  				left < v->left + v->width &&
-@@ -1347,6 +1348,7 @@ static uint GetWindowZPriority(WindowClass wc)
+@@ -1347,6 +1352,7 @@ static uint GetWindowZPriority(WindowClass wc)
  			[[fallthrough]];
  
  		case WindowClass::DropdownMenu:
@@ -6541,6 +6938,60 @@ index b4f399d..79ae99f 100644
  			++z_priority;
  			[[fallthrough]];
  
+@@ -1497,7 +1503,7 @@ void Window::FindWindowPlacementAndResize(int def_width, int def_height, bool al
+ 			int free_height = _screen.height;
+ 			const Window *wt = FindWindowById(WindowClass::Statusbar, 0);
+ 			if (wt != nullptr) free_height -= wt->height;
+-			wt = FindWindowById(WindowClass::MainToolbar, 0);
++			wt = IsMainToolbarHidden() ? nullptr : FindWindowById(WindowClass::MainToolbar, 0);
+ 			if (wt != nullptr) free_height -= wt->height;
+ 
+ 			int enlarge_x = std::max(std::min(def_width  - this->width,  _screen.width - this->width),  0);
+@@ -1522,7 +1528,7 @@ void Window::FindWindowPlacementAndResize(int def_width, int def_height, bool al
+ 
+ 	if (nx + this->width > _screen.width) nx -= (nx + this->width - _screen.width);
+ 
+-	const Window *wt = FindWindowById(WindowClass::MainToolbar, 0);
++	const Window *wt = IsMainToolbarHidden() ? nullptr : FindWindowById(WindowClass::MainToolbar, 0);
+ 	ny = std::max(ny, (wt == nullptr || this == wt || this->top == 0) ? 0 : wt->height);
+ 	nx = std::max(nx, 0);
+ 
+@@ -1630,7 +1636,7 @@ static Point GetAutoPlacePosition(int width, int height)
+ 	bool rtl = _current_text_dir == TD_RTL;
+ 
+ 	/* First attempt, try top-left of the screen */
+-	const Window *main_toolbar = FindWindowByClass(WindowClass::MainToolbar);
++	const Window *main_toolbar = IsMainToolbarHidden() ? nullptr : FindWindowByClass(WindowClass::MainToolbar);
+ 	const int toolbar_y =  main_toolbar != nullptr ? main_toolbar->height : 0;
+ 	if (IsGoodAutoPlace1(rtl ? _screen.width - width : 0, toolbar_y, width, height, toolbar_y, pt)) return pt;
+ 
+@@ -1693,6 +1699,9 @@ restart:
+  */
+ Point GetToolbarAlignedWindowPosition(int window_width)
+ {
++	if (IsMainToolbarHidden()) {
++		return { _current_text_dir == TD_RTL ? 0 : _screen.width - window_width, 0 };
++	}
+ 	const Window *w = FindWindowById(WindowClass::MainToolbar, 0);
+ 	assert(w != nullptr);
+ 	Point pt = { _current_text_dir == TD_RTL ? w->left : (w->left + w->width) - window_width, w->top + w->height };
+@@ -2081,7 +2090,7 @@ static void EnsureVisibleCaption(Window *w, int nx, int ny)
+ 		ny = Clamp(ny, 0, _screen.height - min_visible);
+ 
+ 		/* Make sure the title bar isn't hidden behind the main tool bar or the status bar. */
+-		PreventHiding(&nx, &ny, caption_rect, FindWindowById(WindowClass::MainToolbar, 0), w->left, PreventHideDirection::Down);
++		PreventHiding(&nx, &ny, caption_rect, IsMainToolbarHidden() ? nullptr : FindWindowById(WindowClass::MainToolbar, 0), w->left, PreventHideDirection::Down);
+ 		PreventHiding(&nx, &ny, caption_rect, FindWindowById(WindowClass::Statusbar, 0), w->left, PreventHideDirection::Up);
+ 	}
+ 
+@@ -2147,6 +2156,7 @@ void ResizeWindow(Window *w, int delta_x, int delta_y, bool clamp_to_screen, boo
+  */
+ int GetMainViewTop()
+ {
++	if (IsMainToolbarHidden()) return 0;
+ 	Window *w = FindWindowById(WindowClass::MainToolbar, 0);
+ 	return (w == nullptr) ? 0 : w->top + w->height;
+ }
 diff --git a/src/window_type.h b/src/window_type.h
 index 6e154c4..d5af170 100644
 --- a/src/window_type.h
