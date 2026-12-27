@@ -3966,6 +3966,56 @@ index 9c95053..5d1ab7f 100644
  #endif /* UNIX */
  
  #ifdef __EMSCRIPTEN__
+diff --git a/src/network/core/tcp.cpp b/src/network/core/tcp.cpp
+index 314c9ea..0fff3fc 100644
+--- a/src/network/core/tcp.cpp
++++ b/src/network/core/tcp.cpp
+@@ -202,7 +202,12 @@ bool NetworkTCPSocketHandler::CanSendReceive()
+ 	FD_SET(this->sock, &write_fd);
+ 
+ 	tv.tv_sec = tv.tv_usec = 0; // don't block at all.
+-	if (select(FD_SETSIZE, &read_fd, &write_fd, nullptr, &tv) < 0) return false;
++#ifdef __vita__
++	int nfds = std::min<int>(this->sock + 1, FD_SETSIZE);
++#else
++	int nfds = FD_SETSIZE;
++#endif
++	if (select(nfds, &read_fd, &write_fd, nullptr, &tv) < 0) return false;
+ 
+ 	this->writable = !!FD_ISSET(this->sock, &write_fd);
+ 	return FD_ISSET(this->sock, &read_fd) != 0;
+diff --git a/src/network/network_client.cpp b/src/network/network_client.cpp
+index 0c45b97..51caa03 100644
+--- a/src/network/network_client.cpp
++++ b/src/network/network_client.cpp
+@@ -104,6 +104,14 @@ ClientNetworkGameSocketHandler::ClientNetworkGameSocketHandler(SOCKET s, std::st
+ {
+ 	assert(ClientNetworkGameSocketHandler::my_client == nullptr);
+ 	ClientNetworkGameSocketHandler::my_client = this;
++#ifdef __vita__
++	/* Re-apply TCP_NODELAY after connect() completes in case SceNet ignored it pre-handshake,
++	 * and ensure generous socket buffers so map/command bursts never stall. */
++	SetNoDelay(s);
++	int buf_size = 64 * 1024;
++	setsockopt(s, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
++	setsockopt(s, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
++#endif
+ }
+ 
+ /** Clear whatever we assigned. */
+@@ -406,6 +414,12 @@ NetworkRecvStatus ClientNetworkGameSocketHandler::SendCommand(const CommandPacke
+ 	my_client->NetworkGameSocketHandler::SendCommand(*p, cp);
+ 
+ 	my_client->SendPacket(std::move(p));
++#ifdef __vita__
++	/* Flush player build/action commands immediately on Vita instead of waiting for the next game tick. */
++	if (my_client->IsConnected() && my_client->writable) {
++		my_client->SendPackets();
++	}
++#endif
+ 	return NetworkRecvStatus::Okay;
+ }
+ 
 diff --git a/src/openttd.cpp b/src/openttd.cpp
 index f392064..0548d2e 100644
 --- a/src/openttd.cpp
