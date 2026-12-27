@@ -1,0 +1,3847 @@
+From 5cd96d26961abb3e4e783a285fefa5bcb8d78fb4 Mon Sep 17 00:00:00 2001
+From: lfzimmermann <luca-zimmermann@kagenao.de>
+Date: Mon, 28 Dec 2026 00:59:10 +0900
+Subject: [PATCH] Port OpenTTD to PS Vita (PCH-1000 OLED) with remappable
+ controller and front/rear touch
+
+---
+ CMakeLists.txt                      |   68 +-
+ cmake/CompileFlags.cmake            |    8 +-
+ cmake/Options.cmake                 |    6 +-
+ cmake/SourceList.cmake              |    3 +
+ src/CMakeLists.txt                  |    7 +-
+ src/controller.cpp                  | 1307 +++++++++++++++++++++++++++
+ src/controller.h                    |  307 +++++++
+ src/controller_gui.cpp              |  834 +++++++++++++++++
+ src/core/random_func.cpp            |    4 +
+ src/dedicated.cpp                   |    4 +
+ src/fileio.cpp                      |   20 +
+ src/gfx_type.h                      |    4 +-
+ src/intro_gui.cpp                   |    3 +
+ src/lang/english.txt                |   50 +
+ src/music/CMakeLists.txt            |    2 +-
+ src/network/core/host.cpp           |    5 +
+ src/network/core/os_abstraction.cpp |    5 +-
+ src/network/core/os_abstraction.h   |   10 +-
+ src/openttd.cpp                     |    3 +
+ src/os/unix/crashlog_unix.cpp       |   11 +
+ src/os/unix/library_loader_unix.cpp |    6 +-
+ src/os/unix/survey_unix.cpp         |   10 +
+ src/os/unix/unix.cpp                |   62 +-
+ src/os/unix/unix_main.cpp           |   61 +-
+ src/screenshot_png.cpp              |    4 +-
+ src/stdafx.h                        |    8 +-
+ src/tests/CMakeLists.txt            |    1 +
+ src/tests/controller.cpp            |  118 +++
+ src/toolbar_gui.cpp                 |    4 +
+ src/video/sdl3_v.cpp                |   71 +-
+ src/video/sdl3_v.h                  |    1 +
+ src/widgets/CMakeLists.txt          |    1 +
+ src/widgets/controller_widget.h     |   72 ++
+ src/widgets/intro_widget.h          |    1 +
+ src/window_type.h                   |    1 +
+ 35 files changed, 3038 insertions(+), 44 deletions(-)
+ create mode 100644 src/controller.cpp
+ create mode 100644 src/controller.h
+ create mode 100644 src/controller_gui.cpp
+ create mode 100644 src/tests/controller.cpp
+ create mode 100644 src/widgets/controller_widget.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 715e4de..fc34013 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -18,6 +18,11 @@ if(NOT CMAKE_BUILD_TYPE)
+     set(CMAKE_BUILD_TYPE Debug)
+ endif()
+ 
++if (VITA)
++    set(UNIX TRUE)
++    set(CMAKE_DL_LIBS "")
++endif()
++
+ if (EMSCRIPTEN)
+     set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/os/emscripten/cmake")
+ endif()
+@@ -57,6 +62,9 @@ compile_flags()
+ if(APPLE OR UNIX)
+     add_definitions(-DUNIX)
+ endif()
++if(VITA)
++    add_definitions(-DVITA -D_GNU_SOURCE -D_DEFAULT_SOURCE)
++endif()
+ 
+ if(UNIX)
+     find_package(Doxygen)
+@@ -134,8 +142,8 @@ else()
+     find_package(CURL)
+ endif()
+ 
+-# Breakpad doesn't support emscripten.
+-if(NOT EMSCRIPTEN)
++# Breakpad doesn't support emscripten or PS Vita.
++if(NOT EMSCRIPTEN AND NOT VITA)
+     find_package(unofficial-breakpad NO_MODULE)
+ endif()
+ 
+@@ -152,8 +160,10 @@ if(NOT OPTION_DEDICATED)
+             if(Freetype_FOUND)
+                 find_package(Fontconfig)
+             endif()
+-            find_package(Harfbuzz)
+-            find_package(ICU OPTIONAL_COMPONENTS i18n uc)
++            if(NOT VITA)
++                find_package(Harfbuzz)
++                find_package(ICU OPTIONAL_COMPONENTS i18n uc)
++            endif()
+         endif()
+     endif()
+     find_package(OpusFile)
+@@ -170,7 +180,7 @@ if(APPLE)
+     find_library(QUARTZCORE_LIBRARY QuartzCore)
+ endif()
+ 
+-if(NOT EMSCRIPTEN AND NOT OPTION_DEDICATED)
++if(NOT EMSCRIPTEN AND NOT VITA AND NOT OPTION_DEDICATED)
+     find_package(OpenGL COMPONENTS OpenGL)
+ endif()
+ 
+@@ -244,7 +254,9 @@ include(MSVCFilters)
+ 
+ add_library(openttd_lib OBJECT ${GENERATED_SOURCE_FILES})
+ add_executable(openttd WIN32)
+-add_executable(openttd_test)
++if(NOT VITA)
++    add_executable(openttd_test)
++endif()
+ set_target_properties(openttd PROPERTIES OUTPUT_NAME "${BINARY_NAME}")
+ # All other files are added via target_sources()
+ 
+@@ -288,19 +300,33 @@ target_link_libraries(openttd
+     openttd::basesets
+ )
+ 
+-target_link_libraries(openttd_test PRIVATE openttd_lib)
+-if(ANDROID)
+-    target_link_libraries(openttd_test PRIVATE log)
++if(NOT VITA)
++    target_link_libraries(openttd_test PRIVATE openttd_lib)
++    if(ANDROID)
++        target_link_libraries(openttd_test PRIVATE log)
++    endif()
++
++    include(Catch)
++    catch_discover_tests(openttd_test)
+ endif()
+ 
+-include(Catch)
+-catch_discover_tests(openttd_test)
++if(VITA)
++    target_link_libraries(openttd_lib
++        SceNet_stub
++        SceNetCtl_stub
++        ScePower_stub
++        SceSysmodule_stub
++        SceIofilemgr_stub
++        SceRtc_stub
++        SceAppMgr_stub
++    )
++endif()
+ 
+ if(HAIKU)
+     target_link_libraries(openttd_lib "be" "network" "midi")
+ endif()
+ 
+-if(IPO_FOUND)
++if(IPO_FOUND AND NOT VITA)
+     set_target_properties(openttd PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE True)
+     set_target_properties(openttd PROPERTIES INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL True)
+     set_target_properties(openttd PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO True)
+@@ -315,7 +341,9 @@ link_package(LZO)
+ 
+ if(NOT WIN32 AND NOT EMSCRIPTEN)
+     link_package(CURL ENCOURAGED)
+-    target_link_libraries(openttd_lib ${CMAKE_DL_LIBS})
++    if(NOT VITA)
++        target_link_libraries(openttd_lib ${CMAKE_DL_LIBS})
++    endif()
+ endif()
+ 
+ if(NOT EMSCRIPTEN)
+@@ -345,6 +373,12 @@ if(NOT OPTION_DEDICATED)
+     endif()
+ endif()
+ 
++if(VITA)
++    if(FREETYPE_FOUND)
++        target_link_libraries(openttd_lib bz2)
++    endif()
++endif()
++
+ include(3rdparty/llvm/CheckAtomic)
+ 
+ if(APPLE)
+@@ -465,7 +499,13 @@ endif()
+ 
+ enable_testing()
+ 
+-add_subdirectory(regression)
++if(NOT VITA)
++    add_subdirectory(regression)
++endif()
++
++if(VITA AND DEFINED VITA_PACKAGE_CMAKE)
++    include("${VITA_PACKAGE_CMAKE}")
++endif()
+ 
+ if(APPLE OR WIN32)
+     find_package(Pandoc)
+diff --git a/cmake/CompileFlags.cmake b/cmake/CompileFlags.cmake
+index 797dc7b..dcca03a 100644
+--- a/cmake/CompileFlags.cmake
++++ b/cmake/CompileFlags.cmake
+@@ -28,8 +28,12 @@ macro(compile_flags)
+     # it does not appear to support the $<> tags.
+     add_compile_options(
+         "$<$<CONFIG:Debug>:-D_DEBUG>"
+-        "$<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>" # FORTIFY_SOURCE should only be used in non-debug builds (requires -O1+)
+     )
++    if(NOT VITA)
++        add_compile_options(
++            "$<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>" # FORTIFY_SOURCE should only be used in non-debug builds (requires -O1+)
++        )
++    endif()
+     if(MINGW)
+         add_link_options(
+             "$<$<NOT:$<CONFIG:Debug>>:-fstack-protector>" # Prevent undefined references when _FORTIFY_SOURCE > 0
+@@ -122,7 +126,7 @@ macro(compile_flags)
+         message(FATAL_ERROR "No warning flags are set for this compiler yet; please consider creating a Pull Request to add support for this compiler.")
+     endif()
+ 
+-    if(NOT WIN32 AND NOT HAIKU)
++    if(NOT WIN32 AND NOT HAIKU AND NOT VITA)
+         # rdynamic is used to get useful stack traces from crash reports.
+         set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -rdynamic")
+     endif()
+diff --git a/cmake/Options.cmake b/cmake/Options.cmake
+index cf4655a..410062d 100644
+--- a/cmake/Options.cmake
++++ b/cmake/Options.cmake
+@@ -13,6 +13,10 @@ function(set_directory_options)
+         set(DEFAULT_PERSONAL_DIR "OpenTTD")
+         set(DEFAULT_SHARED_DIR "(not set)")
+         set(DEFAULT_GLOBAL_DIR "(not set)")
++    elseif(VITA)
++        set(DEFAULT_PERSONAL_DIR "OpenTTD")
++        set(DEFAULT_SHARED_DIR "app0:")
++        set(DEFAULT_GLOBAL_DIR "(not set)")
+     elseif(UNIX)
+         set(DEFAULT_PERSONAL_DIR ".${BINARY_NAME}")
+         set(DEFAULT_SHARED_DIR "(not set)")
+@@ -46,7 +50,7 @@ endfunction()
+ function(set_options)
+     option(OPTION_PACKAGE_DEPENDENCIES "Copy dependencies into lib/ for easy packaging (Linux only)" OFF)
+ 
+-    if(UNIX AND NOT APPLE AND NOT OPTION_PACKAGE_DEPENDENCIES)
++    if(UNIX AND NOT APPLE AND NOT VITA AND NOT OPTION_PACKAGE_DEPENDENCIES)
+         set(DEFAULT_OPTION_INSTALL_FHS ON)
+     else()
+         set(DEFAULT_OPTION_INSTALL_FHS OFF)
+diff --git a/cmake/SourceList.cmake b/cmake/SourceList.cmake
+index 6c9ebe9..5a7e9be 100644
+--- a/cmake/SourceList.cmake
++++ b/cmake/SourceList.cmake
+@@ -44,5 +44,8 @@ endfunction()
+ # For example: ADD_IF SDL_FOUND AND Allegro_FOUND
+ #
+ function(add_test_files)
++    if(NOT TARGET openttd_test)
++        return()
++    endif()
+     _add_files_tgt(openttd_test ${ARGV})
+ endfunction()
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 9b1a859..73b227f 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -24,7 +24,9 @@ add_subdirectory(saveload)
+ add_subdirectory(sound)
+ add_subdirectory(spriteloader)
+ add_subdirectory(table)
+-add_subdirectory(tests)
++if(NOT VITA)
++    add_subdirectory(tests)
++endif()
+ add_subdirectory(timer)
+ add_subdirectory(video)
+ add_subdirectory(widgets)
+@@ -131,6 +133,9 @@ add_files(
+     console_gui.h
+     console_internal.h
+     console_type.h
++    controller.cpp
++    controller.h
++    controller_gui.cpp
+     cpu.cpp
+     cpu.h
+     crashlog.cpp
+diff --git a/src/controller.cpp b/src/controller.cpp
+new file mode 100644
+index 0000000..46ff867
+--- /dev/null
++++ b/src/controller.cpp
+@@ -0,0 +1,1307 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file controller.cpp Implementation of remappable gamepad and dual-touchscreen input. */
++
++#include "stdafx.h"
++#include "controller.h"
++#include "core/math_func.hpp"
++#include "core/string_consumer.hpp"
++#include "debug.h"
++#include "fios.h"
++#include "gfx_func.h"
++#include "gui.h"
++#include "ini_type.h"
++#include "openttd.h"
++#include "progress.h"
++#include "querystring_gui.h"
++#include "rail_gui.h"
++#include "road_gui.h"
++#include "settings_type.h"
++#include "smallmap_gui.h"
++#include "string_func.h"
++#include "terraform_gui.h"
++#include "toolbar_gui.h"
++#include "video/video_driver.hpp"
++#include "viewport_func.h"
++#include "window_func.h"
++#include "window_gui.h"
++#include "zoom_func.h"
++
++#ifdef WITH_SDL3
++#	include <SDL3/SDL.h>
++#endif
++
++#include <cmath>
++
++#include "safeguards.h"
++
++std::string _controller_file;
++
++extern RailType _last_built_railtype;
++extern RoadType _last_built_roadtype;
++
++namespace {
++
++struct ButtonMeta {
++	ControllerButton button;
++	std::string_view config_name;
++	std::string_view display_name;
++};
++
++static constexpr ButtonMeta _button_meta[] = {
++	{ ControllerButton::Cross,           "cross",             "Cross (X)" },
++	{ ControllerButton::Circle,          "circle",            "Circle (O)" },
++	{ ControllerButton::Square,          "square",            "Square" },
++	{ ControllerButton::Triangle,        "triangle",          "Triangle" },
++	{ ControllerButton::L1,              "l_trigger",         "L Trigger" },
++	{ ControllerButton::R1,              "r_trigger",         "R Trigger" },
++	{ ControllerButton::DpadUp,          "dpad_up",           "D-Pad Up" },
++	{ ControllerButton::DpadDown,        "dpad_down",         "D-Pad Down" },
++	{ ControllerButton::DpadLeft,        "dpad_left",         "D-Pad Left" },
++	{ ControllerButton::DpadRight,       "dpad_right",        "D-Pad Right" },
++	{ ControllerButton::Start,           "start",             "Start" },
++	{ ControllerButton::Select,          "select",            "Select" },
++	{ ControllerButton::L2,              "l2",                "L2 Trigger" },
++	{ ControllerButton::R2,              "r2",                "R2 Trigger" },
++	{ ControllerButton::L3,              "l3",                "L3 (Left Stick)" },
++	{ ControllerButton::R3,              "r3",                "R3 (Right Stick)" },
++	{ ControllerButton::RearTopLeft,     "rear_top_left",     "Rear Touch Top-Left (L2)" },
++	{ ControllerButton::RearTopRight,    "rear_top_right",    "Rear Touch Top-Right (R2)" },
++	{ ControllerButton::RearBottomLeft,  "rear_bottom_left",  "Rear Touch Bottom-Left (L3)" },
++	{ ControllerButton::RearBottomRight, "rear_bottom_right", "Rear Touch Bottom-Right (R3)" },
++};
++static_assert(std::size(_button_meta) == to_underlying(ControllerButton::End));
++
++struct ActionMeta {
++	ControllerAction action;
++	std::string_view config_name;
++	std::string_view display_name;
++};
++
++static constexpr ActionMeta _action_meta[] = {
++	{ ControllerAction::None,               "none",                "Unbound" },
++	{ ControllerAction::LeftClick,          "left_click",          "Left Click / Drag" },
++	{ ControllerAction::RightClick,         "right_click",         "Right Click / Scroll" },
++	{ ControllerAction::MiddleClick,        "middle_click",        "Middle Click" },
++	{ ControllerAction::PanUp,              "pan_up",              "Pan Map Up" },
++	{ ControllerAction::PanDown,            "pan_down",            "Pan Map Down" },
++	{ ControllerAction::PanLeft,            "pan_left",            "Pan Map Left" },
++	{ ControllerAction::PanRight,           "pan_right",           "Pan Map Right" },
++	{ ControllerAction::ZoomIn,             "zoom_in",             "Zoom In / Scroll Up" },
++	{ ControllerAction::ZoomOut,            "zoom_out",            "Zoom Out / Scroll Down" },
++	{ ControllerAction::ModifierCtrl,       "ctrl",                "Hold Ctrl Modifier" },
++	{ ControllerAction::ModifierShift,      "shift",               "Hold Shift Modifier" },
++	{ ControllerAction::CursorSlow,         "cursor_slow",         "Precision Slow Cursor" },
++	{ ControllerAction::CursorFast,         "cursor_fast",         "Fast Cursor Boost" },
++	{ ControllerAction::Pause,              "pause",               "Pause / Unpause" },
++	{ ControllerAction::FastForward,        "fast_forward",        "Hold Fast Forward" },
++	{ ControllerAction::EscapeCancel,       "escape",              "Escape / Cancel Tool" },
++	{ ControllerAction::CloseAllWindows,    "close_all_windows",   "Close All Windows" },
++	{ ControllerAction::ToggleSmallMap,     "smallmap",            "Toggle Small Map" },
++	{ ControllerAction::ToggleTransparency, "transparency",        "Toggle Transparency" },
++	{ ControllerAction::ShowControlsMenu,   "controls_menu",       "Open Controls Menu" },
++	{ ControllerAction::ShowGameOptions,    "game_options",        "Open Game Options" },
++	{ ControllerAction::SaveGame,           "save_game",           "Save Game" },
++	{ ControllerAction::OnScreenKeyboard,   "osk",                 "On-Screen Keyboard" },
++	{ ControllerAction::BuildRail,          "build_rail",          "Build Rail Toolbar" },
++	{ ControllerAction::BuildRoad,          "build_road",          "Build Road Toolbar" },
++	{ ControllerAction::BuildWater,         "build_water",         "Build Docks Toolbar" },
++	{ ControllerAction::BuildAir,           "build_air",           "Build Airport Toolbar" },
++	{ ControllerAction::Terraform,          "terraform",           "Landscaping Toolbar" },
++	{ ControllerAction::Demolish,           "demolish",            "Demolish Tool" },
++	{ ControllerAction::ConfirmEnter,       "confirm",             "Confirm / Enter" },
++	{ ControllerAction::CenterCursor,       "center_cursor",       "Center Cursor" },
++};
++static_assert(std::size(_action_meta) == to_underlying(ControllerAction::End));
++
++template <typename EnumT>
++struct ModeMeta {
++	EnumT value;
++	std::string_view config_name;
++	std::string_view display_name;
++};
++
++static constexpr ModeMeta<StickMode> _stick_mode_meta[] = {
++	{ StickMode::Disabled,   "disabled",    "Disabled" },
++	{ StickMode::MoveCursor, "move_cursor", "Move Cursor" },
++	{ StickMode::PanMap,     "pan_map",     "Pan Map" },
++	{ StickMode::ZoomScroll, "zoom_scroll", "Zoom / Scroll" },
++};
++static_assert(std::size(_stick_mode_meta) == to_underlying(StickMode::End));
++
++static constexpr ModeMeta<FrontTouchMode> _front_touch_mode_meta[] = {
++	{ FrontTouchMode::Disabled, "disabled", "Disabled" },
++	{ FrontTouchMode::Touchpad, "touchpad", "Touchpad (Indirect Cursor)" },
++	{ FrontTouchMode::Direct,   "direct",   "Direct Touch (Absolute)" },
++};
++static_assert(std::size(_front_touch_mode_meta) == to_underlying(FrontTouchMode::End));
++
++static constexpr ModeMeta<RearTouchMode> _rear_touch_mode_meta[] = {
++	{ RearTouchMode::Disabled, "disabled", "Disabled (Unbound)" },
++	{ RearTouchMode::Zones4,   "zones4",   "4-Zone Virtual Buttons" },
++	{ RearTouchMode::Touchpad, "touchpad", "Touchpad (Move Cursor)" },
++	{ RearTouchMode::PanMap,   "pan_map",  "Pan Map" },
++};
++static_assert(std::size(_rear_touch_mode_meta) == to_underlying(RearTouchMode::End));
++
++static int ParseIntClamped(std::string_view sv, int fallback, int min_val, int max_val)
++{
++	auto parsed = ParseInteger<int>(sv);
++	if (!parsed.has_value()) return fallback;
++	return Clamp(*parsed, min_val, max_val);
++}
++
++static bool ParseBoolStr(std::string_view sv, bool fallback)
++{
++	if (StrEqualsIgnoreCase(sv, "true") || sv == "1" || StrEqualsIgnoreCase(sv, "on")) return true;
++	if (StrEqualsIgnoreCase(sv, "false") || sv == "0" || StrEqualsIgnoreCase(sv, "off")) return false;
++	return fallback;
++}
++
++#ifdef WITH_SDL3
++static std::optional<ControllerButton> MapSdlGamepadButton(Uint8 sdl_btn)
++{
++	switch (sdl_btn) {
++		case SDL_GAMEPAD_BUTTON_SOUTH:          return ControllerButton::Cross;
++		case SDL_GAMEPAD_BUTTON_EAST:           return ControllerButton::Circle;
++		case SDL_GAMEPAD_BUTTON_WEST:           return ControllerButton::Square;
++		case SDL_GAMEPAD_BUTTON_NORTH:          return ControllerButton::Triangle;
++		case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:  return ControllerButton::L1;
++		case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return ControllerButton::R1;
++		case SDL_GAMEPAD_BUTTON_DPAD_UP:        return ControllerButton::DpadUp;
++		case SDL_GAMEPAD_BUTTON_DPAD_DOWN:      return ControllerButton::DpadDown;
++		case SDL_GAMEPAD_BUTTON_DPAD_LEFT:      return ControllerButton::DpadLeft;
++		case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:     return ControllerButton::DpadRight;
++		case SDL_GAMEPAD_BUTTON_START:          return ControllerButton::Start;
++		case SDL_GAMEPAD_BUTTON_BACK:           return ControllerButton::Select;
++		case SDL_GAMEPAD_BUTTON_LEFT_STICK:     return ControllerButton::L3;
++		case SDL_GAMEPAD_BUTTON_RIGHT_STICK:    return ControllerButton::R3;
++		default: return std::nullopt;
++	}
++}
++
++static bool IsRearTouchDevice(SDL_TouchID touch_id)
++{
++#ifdef __vita__
++	/* SDL3 Vita backend assigns touchID = port + 1: 1 = Front, 2 = Back. */
++	if (touch_id == 2) return true;
++	if (touch_id == 1) return false;
++#endif
++	SDL_TouchDeviceType dtype = SDL_GetTouchDeviceType(touch_id);
++	return dtype == SDL_TOUCH_DEVICE_INDIRECT_ABSOLUTE || dtype == SDL_TOUCH_DEVICE_INDIRECT_RELATIVE;
++}
++#endif /* WITH_SDL3 */
++
++static bool IsHoldableAction(ControllerAction action)
++{
++	switch (action) {
++		case ControllerAction::LeftClick:
++		case ControllerAction::RightClick:
++		case ControllerAction::MiddleClick:
++		case ControllerAction::PanUp:
++		case ControllerAction::PanDown:
++		case ControllerAction::PanLeft:
++		case ControllerAction::PanRight:
++		case ControllerAction::ModifierCtrl:
++		case ControllerAction::ModifierShift:
++		case ControllerAction::CursorSlow:
++		case ControllerAction::CursorFast:
++		case ControllerAction::FastForward:
++			return true;
++		default:
++			return false;
++	}
++}
++
++} // namespace
++
++std::string_view ControllerButtonConfigName(ControllerButton button)
++{
++	size_t idx = to_underlying(button);
++	return idx < std::size(_button_meta) ? _button_meta[idx].config_name : "unknown"sv;
++}
++
++std::string_view ControllerButtonDisplayName(ControllerButton button)
++{
++	size_t idx = to_underlying(button);
++	return idx < std::size(_button_meta) ? _button_meta[idx].display_name : "Unknown"sv;
++}
++
++std::optional<ControllerButton> ParseControllerButton(std::string_view name)
++{
++	for (const auto &meta : _button_meta) {
++		if (StrEqualsIgnoreCase(name, meta.config_name)) return meta.button;
++	}
++	return std::nullopt;
++}
++
++std::string_view ControllerActionConfigName(ControllerAction action)
++{
++	size_t idx = to_underlying(action);
++	return idx < std::size(_action_meta) ? _action_meta[idx].config_name : "none"sv;
++}
++
++std::string_view ControllerActionDisplayName(ControllerAction action)
++{
++	size_t idx = to_underlying(action);
++	return idx < std::size(_action_meta) ? _action_meta[idx].display_name : "Unbound"sv;
++}
++
++std::optional<ControllerAction> ParseControllerAction(std::string_view name)
++{
++	for (const auto &meta : _action_meta) {
++		if (StrEqualsIgnoreCase(name, meta.config_name)) return meta.action;
++	}
++	return std::nullopt;
++}
++
++std::string_view StickModeConfigName(StickMode mode)
++{
++	size_t idx = to_underlying(mode);
++	return idx < std::size(_stick_mode_meta) ? _stick_mode_meta[idx].config_name : "disabled"sv;
++}
++
++std::string_view StickModeDisplayName(StickMode mode)
++{
++	size_t idx = to_underlying(mode);
++	return idx < std::size(_stick_mode_meta) ? _stick_mode_meta[idx].display_name : "Disabled"sv;
++}
++
++std::optional<StickMode> ParseStickMode(std::string_view name)
++{
++	for (const auto &meta : _stick_mode_meta) {
++		if (StrEqualsIgnoreCase(name, meta.config_name)) return meta.value;
++	}
++	return std::nullopt;
++}
++
++std::string_view FrontTouchModeConfigName(FrontTouchMode mode)
++{
++	size_t idx = to_underlying(mode);
++	return idx < std::size(_front_touch_mode_meta) ? _front_touch_mode_meta[idx].config_name : "disabled"sv;
++}
++
++std::string_view FrontTouchModeDisplayName(FrontTouchMode mode)
++{
++	size_t idx = to_underlying(mode);
++	return idx < std::size(_front_touch_mode_meta) ? _front_touch_mode_meta[idx].display_name : "Disabled"sv;
++}
++
++std::optional<FrontTouchMode> ParseFrontTouchMode(std::string_view name)
++{
++	for (const auto &meta : _front_touch_mode_meta) {
++		if (StrEqualsIgnoreCase(name, meta.config_name)) return meta.value;
++	}
++	return std::nullopt;
++}
++
++std::string_view RearTouchModeConfigName(RearTouchMode mode)
++{
++	size_t idx = to_underlying(mode);
++	return idx < std::size(_rear_touch_mode_meta) ? _rear_touch_mode_meta[idx].config_name : "disabled"sv;
++}
++
++std::string_view RearTouchModeDisplayName(RearTouchMode mode)
++{
++	size_t idx = to_underlying(mode);
++	return idx < std::size(_rear_touch_mode_meta) ? _rear_touch_mode_meta[idx].display_name : "Disabled (Unbound)"sv;
++}
++
++std::optional<RearTouchMode> ParseRearTouchMode(std::string_view name)
++{
++	for (const auto &meta : _rear_touch_mode_meta) {
++		if (StrEqualsIgnoreCase(name, meta.config_name)) return meta.value;
++	}
++	return std::nullopt;
++}
++
++void ControllerConfig::ResetToDefaults()
++{
++	this->bindings.fill(ControllerAction::None);
++
++	/* Ergonomic PlayStation Vita default layout (100% remappable in-game). */
++	this->SetBinding(ControllerButton::Cross,     ControllerAction::LeftClick);
++	this->SetBinding(ControllerButton::Circle,    ControllerAction::RightClick);
++	this->SetBinding(ControllerButton::Square,    ControllerAction::ZoomIn);
++	this->SetBinding(ControllerButton::Triangle,  ControllerAction::ZoomOut);
++	this->SetBinding(ControllerButton::L1,        ControllerAction::ModifierShift);
++	this->SetBinding(ControllerButton::R1,        ControllerAction::ModifierCtrl);
++	this->SetBinding(ControllerButton::DpadUp,    ControllerAction::PanUp);
++	this->SetBinding(ControllerButton::DpadDown,  ControllerAction::PanDown);
++	this->SetBinding(ControllerButton::DpadLeft,  ControllerAction::PanLeft);
++	this->SetBinding(ControllerButton::DpadRight, ControllerAction::PanRight);
++	this->SetBinding(ControllerButton::Start,     ControllerAction::Pause);
++	this->SetBinding(ControllerButton::Select,    ControllerAction::EscapeCancel);
++
++	/* Optional external gamepad buttons. */
++	this->SetBinding(ControllerButton::L2, ControllerAction::CursorSlow);
++	this->SetBinding(ControllerButton::R2, ControllerAction::FastForward);
++	this->SetBinding(ControllerButton::L3, ControllerAction::CenterCursor);
++	this->SetBinding(ControllerButton::R3, ControllerAction::ToggleSmallMap);
++
++	/* Rear touchpad zones are strictly UNBOUND by default. */
++	this->SetBinding(ControllerButton::RearTopLeft,     ControllerAction::None);
++	this->SetBinding(ControllerButton::RearTopRight,    ControllerAction::None);
++	this->SetBinding(ControllerButton::RearBottomLeft,  ControllerAction::None);
++	this->SetBinding(ControllerButton::RearBottomRight, ControllerAction::None);
++
++	this->left_stick_mode = StickMode::MoveCursor;
++	this->right_stick_mode = StickMode::PanMap;
++	this->cursor_speed = 8;
++	this->pan_speed = 8;
++	this->deadzone_percent = 18;
++	this->invert_left_y = false;
++	this->invert_right_y = false;
++
++	this->front_touch_mode = FrontTouchMode::Touchpad;
++	this->front_touch_sensitivity = 120;
++	this->front_touch_tap_click = true;
++	this->front_touch_two_finger_right_click = true;
++	this->front_touch_pinch_zoom = true;
++
++	/* Rear touchpad is strictly DISABLED / UNBOUND by default. */
++	this->rear_touch_mode = RearTouchMode::Disabled;
++	this->rear_touch_sensitivity = 100;
++}
++
++void ControllerConfig::Load(const IniFile &ini)
++{
++	if (const IniGroup *buttons = ini.GetGroup("buttons"); buttons != nullptr) {
++		for (const auto &meta : _button_meta) {
++			const IniItem *item = buttons->GetItem(meta.config_name);
++			if (item != nullptr && item->value.has_value()) {
++				if (auto action = ParseControllerAction(*item->value); action.has_value()) {
++					this->SetBinding(meta.button, *action);
++				}
++			}
++		}
++	}
++
++	if (const IniGroup *sticks = ini.GetGroup("sticks"); sticks != nullptr) {
++		if (const IniItem *item = sticks->GetItem("left_mode"); item != nullptr && item->value.has_value()) {
++			if (auto m = ParseStickMode(*item->value); m.has_value()) this->left_stick_mode = *m;
++		}
++		if (const IniItem *item = sticks->GetItem("right_mode"); item != nullptr && item->value.has_value()) {
++			if (auto m = ParseStickMode(*item->value); m.has_value()) this->right_stick_mode = *m;
++		}
++		if (const IniItem *item = sticks->GetItem("cursor_speed"); item != nullptr && item->value.has_value()) {
++			this->cursor_speed = static_cast<uint8_t>(ParseIntClamped(*item->value, this->cursor_speed, 1, 20));
++		}
++		if (const IniItem *item = sticks->GetItem("pan_speed"); item != nullptr && item->value.has_value()) {
++			this->pan_speed = static_cast<uint8_t>(ParseIntClamped(*item->value, this->pan_speed, 1, 20));
++		}
++		if (const IniItem *item = sticks->GetItem("deadzone_percent"); item != nullptr && item->value.has_value()) {
++			this->deadzone_percent = static_cast<uint8_t>(ParseIntClamped(*item->value, this->deadzone_percent, 5, 45));
++		}
++		if (const IniItem *item = sticks->GetItem("invert_left_y"); item != nullptr && item->value.has_value()) {
++			this->invert_left_y = ParseBoolStr(*item->value, this->invert_left_y);
++		}
++		if (const IniItem *item = sticks->GetItem("invert_right_y"); item != nullptr && item->value.has_value()) {
++			this->invert_right_y = ParseBoolStr(*item->value, this->invert_right_y);
++		}
++	}
++
++	if (const IniGroup *front = ini.GetGroup("front_touch"); front != nullptr) {
++		if (const IniItem *item = front->GetItem("mode"); item != nullptr && item->value.has_value()) {
++			if (auto m = ParseFrontTouchMode(*item->value); m.has_value()) this->front_touch_mode = *m;
++		}
++		if (const IniItem *item = front->GetItem("sensitivity"); item != nullptr && item->value.has_value()) {
++			this->front_touch_sensitivity = static_cast<uint8_t>(ParseIntClamped(*item->value, this->front_touch_sensitivity, 50, 250));
++		}
++		if (const IniItem *item = front->GetItem("tap_click"); item != nullptr && item->value.has_value()) {
++			this->front_touch_tap_click = ParseBoolStr(*item->value, this->front_touch_tap_click);
++		}
++		if (const IniItem *item = front->GetItem("two_finger_right_click"); item != nullptr && item->value.has_value()) {
++			this->front_touch_two_finger_right_click = ParseBoolStr(*item->value, this->front_touch_two_finger_right_click);
++		}
++		if (const IniItem *item = front->GetItem("pinch_zoom"); item != nullptr && item->value.has_value()) {
++			this->front_touch_pinch_zoom = ParseBoolStr(*item->value, this->front_touch_pinch_zoom);
++		}
++	}
++
++	if (const IniGroup *rear = ini.GetGroup("rear_touch"); rear != nullptr) {
++		if (const IniItem *item = rear->GetItem("mode"); item != nullptr && item->value.has_value()) {
++			if (auto m = ParseRearTouchMode(*item->value); m.has_value()) this->rear_touch_mode = *m;
++		}
++		if (const IniItem *item = rear->GetItem("sensitivity"); item != nullptr && item->value.has_value()) {
++			this->rear_touch_sensitivity = static_cast<uint8_t>(ParseIntClamped(*item->value, this->rear_touch_sensitivity, 50, 250));
++		}
++	}
++}
++
++void ControllerConfig::Save(IniFile &ini) const
++{
++	IniGroup &buttons = ini.GetOrCreateGroup("buttons");
++	for (const auto &meta : _button_meta) {
++		buttons.GetOrCreateItem(meta.config_name).SetValue(ControllerActionConfigName(this->GetBinding(meta.button)));
++	}
++
++	IniGroup &sticks = ini.GetOrCreateGroup("sticks");
++	sticks.GetOrCreateItem("left_mode").SetValue(StickModeConfigName(this->left_stick_mode));
++	sticks.GetOrCreateItem("right_mode").SetValue(StickModeConfigName(this->right_stick_mode));
++	sticks.GetOrCreateItem("cursor_speed").SetValue(fmt::format("{}", this->cursor_speed));
++	sticks.GetOrCreateItem("pan_speed").SetValue(fmt::format("{}", this->pan_speed));
++	sticks.GetOrCreateItem("deadzone_percent").SetValue(fmt::format("{}", this->deadzone_percent));
++	sticks.GetOrCreateItem("invert_left_y").SetValue(this->invert_left_y ? "true" : "false");
++	sticks.GetOrCreateItem("invert_right_y").SetValue(this->invert_right_y ? "true" : "false");
++
++	IniGroup &front = ini.GetOrCreateGroup("front_touch");
++	front.GetOrCreateItem("mode").SetValue(FrontTouchModeConfigName(this->front_touch_mode));
++	front.GetOrCreateItem("sensitivity").SetValue(fmt::format("{}", this->front_touch_sensitivity));
++	front.GetOrCreateItem("tap_click").SetValue(this->front_touch_tap_click ? "true" : "false");
++	front.GetOrCreateItem("two_finger_right_click").SetValue(this->front_touch_two_finger_right_click ? "true" : "false");
++	front.GetOrCreateItem("pinch_zoom").SetValue(this->front_touch_pinch_zoom ? "true" : "false");
++
++	IniGroup &rear = ini.GetOrCreateGroup("rear_touch");
++	rear.GetOrCreateItem("mode").SetValue(RearTouchModeConfigName(this->rear_touch_mode));
++	rear.GetOrCreateItem("sensitivity").SetValue(fmt::format("{}", this->rear_touch_sensitivity));
++}
++
++/* static */ ControllerButton ControllerConfig::RearZoneFromCoords(float nx, float ny)
++{
++	bool right = (nx >= 0.5f);
++	bool bottom = (ny >= 0.5f);
++	if (!bottom && !right) return ControllerButton::RearTopLeft;
++	if (!bottom && right) return ControllerButton::RearTopRight;
++	if (bottom && !right) return ControllerButton::RearBottomLeft;
++	return ControllerButton::RearBottomRight;
++}
++
++/* static */ std::pair<float, float> ControllerConfig::ApplyStickDeadzoneAndCurve(float raw_x, float raw_y, uint8_t deadzone_percent, bool invert_y)
++{
++	float dz = static_cast<float>(Clamp<int>(deadzone_percent, 0, 90)) / 100.0f;
++	float x = Clamp(raw_x, -1.0f, 1.0f);
++	float y = Clamp(invert_y ? -raw_y : raw_y, -1.0f, 1.0f);
++
++	float mag = std::sqrt(x * x + y * y);
++	if (mag <= dz || mag < 1e-6f) return { 0.0f, 0.0f };
++
++	float norm = std::min((mag - dz) / (1.0f - dz), 1.0f);
++	/* Smooth quadratic-blended curve for precise small movements and snappy full deflection. */
++	float curved = norm * (0.35f + 0.65f * norm);
++	float scale = curved / mag;
++	return { x * scale, y * scale };
++}
++
++/* static */ ControllerManager &ControllerManager::Get()
++{
++	static ControllerManager instance;
++	return instance;
++}
++
++void ControllerManager::OpenConnectedGamepads()
++{
++#ifdef WITH_SDL3
++	int count = 0;
++	SDL_JoystickID *ids = SDL_GetGamepads(&count);
++	if (ids == nullptr) return;
++
++	for (int i = 0; i < count; ++i) {
++		SDL_Gamepad *gp = SDL_OpenGamepad(ids[i]);
++		if (gp != nullptr) {
++			Debug(Facility::Driver, Severity::Info, "SDL3: Opened gamepad '{}' (id={})", SDL_GetGamepadName(gp), ids[i]);
++			this->open_gamepads.push_back(gp);
++		}
++	}
++	SDL_free(ids);
++#endif
++}
++
++void ControllerManager::CloseAllGamepads()
++{
++#ifdef WITH_SDL3
++	for (SDL_Gamepad *gp : this->open_gamepads) {
++		SDL_CloseGamepad(gp);
++	}
++	this->open_gamepads.clear();
++#endif
++}
++
++void ControllerManager::Initialize()
++{
++	this->ReleaseAllHeldStates();
++#ifdef WITH_SDL3
++	if (!SDL_WasInit(SDL_INIT_GAMEPAD)) {
++		if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
++			Debug(Facility::Driver, Severity::Warning, "SDL3: Failed to initialize gamepad subsystem: {}", SDL_GetError());
++			return;
++		}
++	}
++	this->CloseAllGamepads();
++	this->OpenConnectedGamepads();
++#endif
++}
++
++void ControllerManager::Shutdown()
++{
++	this->CancelCapture();
++	this->ReleaseAllHeldStates();
++#ifdef WITH_SDL3
++	this->CloseAllGamepads();
++	if (SDL_WasInit(SDL_INIT_GAMEPAD)) {
++		SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
++	}
++#endif
++}
++
++void ControllerManager::ReleaseAllHeldStates()
++{
++	this->button_held.fill(false);
++	this->left_stick_x = 0.0f;
++	this->left_stick_y = 0.0f;
++	this->right_stick_x = 0.0f;
++	this->right_stick_y = 0.0f;
++	this->l2_pressed = false;
++	this->r2_pressed = false;
++	this->touch_left_held = false;
++	this->touch_right_held = false;
++	this->tap_left_ticks = 0;
++	this->tap_right_ticks = 0;
++	this->front_fingers.clear();
++	this->rear_fingers.clear();
++	this->front_double_tap_drag = false;
++	this->front_two_finger_active = false;
++	this->front_two_finger_moved = false;
++	this->front_pinch_active = false;
++	this->RefreshMouseButtonStates();
++}
++
++void ControllerManager::StartCapture(std::function<void(ControllerButton)> callback)
++{
++	this->capture_callback = std::move(callback);
++}
++
++void ControllerManager::CancelCapture()
++{
++	this->capture_callback = nullptr;
++}
++
++bool ControllerManager::IsActionHeld(ControllerAction action) const
++{
++	if (action == ControllerAction::None) return false;
++	for (size_t i = 0; i < ControllerConfig::NUM_BUTTONS; ++i) {
++		if (this->button_held[i] && this->config.bindings[i] == action) return true;
++	}
++	return false;
++}
++
++void ControllerManager::RefreshMouseButtonStates()
++{
++	bool want_left = this->IsActionHeld(ControllerAction::LeftClick) || this->touch_left_held || (this->tap_left_ticks > 0);
++	bool want_right = this->IsActionHeld(ControllerAction::RightClick) || this->touch_right_held || (this->tap_right_ticks > 0);
++	bool want_middle = this->IsActionHeld(ControllerAction::MiddleClick);
++
++	bool changed = false;
++
++	if (want_left != this->applied_left_down) {
++		this->applied_left_down = want_left;
++		if (want_left) {
++			_input_pressed.Set(ControlInput::Left);
++		} else {
++			_input_pressed.Reset(ControlInput::Left);
++			_input_clicked.Reset(ControlInput::Left);
++		}
++		changed = true;
++	}
++
++	if (want_right != this->applied_right_down) {
++		this->applied_right_down = want_right;
++		if (want_right) {
++			_input_pressed.Set(ControlInput::Right);
++			_input_clicked.Set(ControlInput::Right);
++		} else {
++			_input_pressed.Reset(ControlInput::Right);
++		}
++		changed = true;
++	}
++
++	if (want_middle != this->applied_middle_down) {
++		this->applied_middle_down = want_middle;
++		if (want_middle) {
++			_input_pressed.Set(ControlInput::Middle);
++			_input_clicked.Set(ControlInput::Middle);
++		} else {
++			_input_pressed.Reset(ControlInput::Middle);
++		}
++		changed = true;
++	}
++
++	if (changed) {
++		HandleMouseEvents();
++	}
++}
++
++void ControllerManager::ScheduleSyntheticClick(bool right_button)
++{
++	if (right_button) {
++		this->tap_right_ticks = 2;
++	} else {
++		this->tap_left_ticks = 2;
++	}
++	this->RefreshMouseButtonStates();
++}
++
++void ControllerManager::MoveCursorSubpixel(float dx, float dy)
++{
++	if (dx == 0.0f && dy == 0.0f) return;
++
++	this->cursor_accum_x += dx;
++	this->cursor_accum_y += dy;
++
++	int ix = static_cast<int>(std::trunc(this->cursor_accum_x));
++	int iy = static_cast<int>(std::trunc(this->cursor_accum_y));
++	if (ix == 0 && iy == 0) return;
++
++	this->cursor_accum_x -= static_cast<float>(ix);
++	this->cursor_accum_y -= static_cast<float>(iy);
++
++	_cursor.in_window = true;
++	if (_cursor.fix_at) {
++		_cursor.UpdateCursorPositionRelative(ix, iy);
++	} else {
++		int new_x = Clamp(_cursor.pos.x + ix, 0, std::max(0, _screen.width - 1));
++		int new_y = Clamp(_cursor.pos.y + iy, 0, std::max(0, _screen.height - 1));
++		_cursor.UpdateCursorPosition(new_x, new_y);
++	}
++	HandleMouseEvents();
++}
++
++void ControllerManager::PanViewportSubpixel(float dx, float dy)
++{
++	if (_game_mode == GameMode::Menu || _game_mode == GameMode::Bootstrap || HasModalProgress()) return;
++
++	Window *mw = GetMainWindow();
++	if (mw == nullptr || mw->viewport == nullptr) return;
++
++	this->pan_accum_x += dx;
++	this->pan_accum_y += dy;
++
++	int ix = static_cast<int>(std::trunc(this->pan_accum_x));
++	int iy = static_cast<int>(std::trunc(this->pan_accum_y));
++	if (ix == 0 && iy == 0) return;
++
++	this->pan_accum_x -= static_cast<float>(ix);
++	this->pan_accum_y -= static_cast<float>(iy);
++
++	mw->viewport->CancelFollow(*mw);
++	mw->viewport->dest_scrollpos_x += ScaleByZoom(ix, mw->viewport->zoom);
++	mw->viewport->dest_scrollpos_y += ScaleByZoom(iy, mw->viewport->zoom);
++}
++
++void ControllerManager::TriggerOneShotAction(ControllerAction action)
++{
++	switch (action) {
++		case ControllerAction::ZoomIn: {
++			Window *w = FindWindowFromPt(_cursor.pos.x, _cursor.pos.y);
++			if (w != nullptr && w->window_class != WindowClass::MainWindow) {
++				_cursor.wheel--;
++				HandleMouseEvents();
++			} else if (_game_mode != GameMode::Menu && _game_mode != GameMode::Bootstrap) {
++				DoZoomInOutWindow(ZOOM_IN, GetMainWindow());
++			}
++			break;
++		}
++
++		case ControllerAction::ZoomOut: {
++			Window *w = FindWindowFromPt(_cursor.pos.x, _cursor.pos.y);
++			if (w != nullptr && w->window_class != WindowClass::MainWindow) {
++				_cursor.wheel++;
++				HandleMouseEvents();
++			} else if (_game_mode != GameMode::Menu && _game_mode != GameMode::Bootstrap) {
++				DoZoomInOutWindow(ZOOM_OUT, GetMainWindow());
++			}
++			break;
++		}
++
++		case ControllerAction::Pause:
++			HandleKeypress(WKC_F1, 0);
++			break;
++
++		case ControllerAction::EscapeCancel:
++			HandleKeypress(WKC_ESC, 0);
++			break;
++
++		case ControllerAction::CloseAllWindows:
++			HandleKeypress(WKC_DELETE, 0);
++			break;
++
++		case ControllerAction::ToggleSmallMap:
++			if (_game_mode != GameMode::Menu && _game_mode != GameMode::Bootstrap) ShowSmallMap();
++			break;
++
++		case ControllerAction::ToggleTransparency:
++			if (_game_mode != GameMode::Menu && _game_mode != GameMode::Bootstrap) HandleKeypress('X', 'x');
++			break;
++
++		case ControllerAction::ShowControlsMenu:
++			ShowControllerSettingsWindow();
++			break;
++
++		case ControllerAction::ShowGameOptions:
++			ShowGameOptions();
++			break;
++
++		case ControllerAction::SaveGame:
++			if (_game_mode == GameMode::Normal) {
++				ShowSaveLoadDialog(AbstractFileType::Savegame, SaveLoadOperation::Save);
++			} else if (_game_mode == GameMode::Editor) {
++				ShowSaveLoadDialog(AbstractFileType::Scenario, SaveLoadOperation::Save);
++			}
++			break;
++
++		case ControllerAction::OnScreenKeyboard:
++			if (EditBoxInGlobalFocus() && _focused_window != nullptr && _focused_window->nested_focus != nullptr) {
++				if (VideoDriver *vd = VideoDriver::GetInstance(); vd != nullptr) {
++					vd->EditBoxGainedFocus();
++				}
++				ShowOnScreenKeyboard(_focused_window, _focused_window->nested_focus->GetIndex());
++			}
++			break;
++
++		case ControllerAction::BuildRail:
++			if (_game_mode == GameMode::Normal) ShowBuildRailToolbar(_last_built_railtype);
++			break;
++
++		case ControllerAction::BuildRoad:
++			if (_game_mode == GameMode::Normal) ShowBuildRoadToolbar(_last_built_roadtype);
++			break;
++
++		case ControllerAction::BuildWater:
++			if (_game_mode != GameMode::Menu && _game_mode != GameMode::Bootstrap) ShowBuildDocksToolbar();
++			break;
++
++		case ControllerAction::BuildAir:
++			if (_game_mode == GameMode::Normal) ShowBuildAirToolbar();
++			break;
++
++		case ControllerAction::Terraform:
++			if (_game_mode != GameMode::Menu && _game_mode != GameMode::Bootstrap) ShowTerraformToolbar();
++			break;
++
++		case ControllerAction::Demolish:
++			if (_game_mode != GameMode::Menu && _game_mode != GameMode::Bootstrap) HandleKeypress('D', 'd');
++			break;
++
++		case ControllerAction::ConfirmEnter:
++			HandleKeypress(WKC_RETURN, 0);
++			break;
++
++		case ControllerAction::CenterCursor:
++			_cursor.in_window = true;
++			_cursor.UpdateCursorPosition(_screen.width / 2, _screen.height / 2);
++			HandleMouseEvents();
++			break;
++
++		default:
++			break;
++	}
++}
++
++void ControllerManager::OnButtonStateChanged(ControllerButton button, bool pressed)
++{
++	if (button >= ControllerButton::End) return;
++	size_t idx = to_underlying(button);
++	bool was_pressed = this->button_held[idx];
++
++	if (pressed && !was_pressed) {
++		this->last_pressed_button = button;
++		if (this->capture_callback) {
++			auto cb = std::move(this->capture_callback);
++			this->capture_callback = nullptr;
++			cb(button);
++			return;
++		}
++	}
++
++	this->button_held[idx] = pressed;
++
++	ControllerAction action = this->config.GetBinding(button);
++	if (action == ControllerAction::None) return;
++
++	if (pressed && !was_pressed && !IsHoldableAction(action)) {
++		this->TriggerOneShotAction(action);
++	}
++
++	this->RefreshMouseButtonStates();
++}
++
++void ControllerManager::OnFrontFingerDown(uint64_t finger_id, float nx, float ny, uint64_t now_ms)
++{
++	if (this->config.front_touch_mode == FrontTouchMode::Disabled) return;
++
++	TouchFingerState f{};
++	f.finger_id = finger_id;
++	f.start_x = nx;
++	f.start_y = ny;
++	f.x = nx;
++	f.y = ny;
++	f.down_ms = now_ms;
++	this->front_fingers.push_back(f);
++
++	if (this->config.front_touch_mode == FrontTouchMode::Direct) {
++		if (this->front_fingers.size() == 1) {
++			_cursor.in_window = true;
++			int px = Clamp(static_cast<int>(nx * _screen.width), 0, std::max(0, _screen.width - 1));
++			int py = Clamp(static_cast<int>(ny * _screen.height), 0, std::max(0, _screen.height - 1));
++			_cursor.UpdateCursorPosition(px, py);
++			HandleMouseEvents();
++			this->touch_left_held = true;
++			this->RefreshMouseButtonStates();
++		} else if (this->front_fingers.size() == 2) {
++			this->touch_left_held = false;
++			this->RefreshMouseButtonStates();
++			this->front_two_finger_active = true;
++			this->front_two_finger_moved = false;
++		}
++		return;
++	}
++
++	/* Touchpad (indirect) mode. */
++	if (this->front_fingers.size() == 1) {
++		/* Double-tap and hold starts left-button drag. */
++		float dist = std::hypot(nx - this->last_front_tap_x, ny - this->last_front_tap_y);
++		if (this->config.front_touch_tap_click && (now_ms - this->last_front_tap_ms) <= 320 && dist < 0.06f) {
++			this->front_double_tap_drag = true;
++			this->touch_left_held = true;
++			this->RefreshMouseButtonStates();
++		}
++	} else if (this->front_fingers.size() == 2) {
++		this->front_two_finger_active = true;
++		this->front_two_finger_moved = false;
++		this->front_pinch_active = false;
++		this->front_pinch_accum = 0.0f;
++		this->front_prev_pinch_dist = std::hypot(
++			this->front_fingers[0].x - this->front_fingers[1].x,
++			this->front_fingers[0].y - this->front_fingers[1].y
++		);
++	}
++}
++
++void ControllerManager::OnFrontFingerMotion(uint64_t finger_id, float nx, float ny, float dx, float dy, uint64_t)
++{
++	if (this->config.front_touch_mode == FrontTouchMode::Disabled) return;
++
++	TouchFingerState *target = nullptr;
++	for (auto &f : this->front_fingers) {
++		if (f.finger_id == finger_id) {
++			target = &f;
++			break;
++		}
++	}
++	if (target == nullptr) return;
++
++	float step_dx = (dx != 0.0f) ? dx : (nx - target->x);
++	float step_dy = (dy != 0.0f) ? dy : (ny - target->y);
++	target->x = nx;
++	target->y = ny;
++	target->total_travel += std::hypot(step_dx, step_dy);
++
++	if (this->config.front_touch_mode == FrontTouchMode::Direct) {
++		if (this->front_fingers.size() == 1) {
++			_cursor.in_window = true;
++			int px = Clamp(static_cast<int>(nx * _screen.width), 0, std::max(0, _screen.width - 1));
++			int py = Clamp(static_cast<int>(ny * _screen.height), 0, std::max(0, _screen.height - 1));
++			_cursor.UpdateCursorPosition(px, py);
++			HandleMouseEvents();
++		} else if (this->front_fingers.size() >= 2) {
++			this->front_two_finger_moved = true;
++			this->PanViewportSubpixel(-step_dx * static_cast<float>(_screen.width), -step_dy * static_cast<float>(_screen.height));
++		}
++		return;
++	}
++
++	/* Touchpad (indirect) mode. */
++	float sens = static_cast<float>(this->config.front_touch_sensitivity) / 100.0f;
++	float move_x = step_dx * static_cast<float>(_screen.width) * sens;
++	float move_y = step_dy * static_cast<float>(_screen.height) * sens;
++
++	if (this->front_fingers.size() == 1) {
++		this->MoveCursorSubpixel(move_x, move_y);
++	} else if (this->front_fingers.size() == 2) {
++		float dist = std::hypot(
++			this->front_fingers[0].x - this->front_fingers[1].x,
++			this->front_fingers[0].y - this->front_fingers[1].y
++		);
++		float ddist = dist - this->front_prev_pinch_dist;
++		this->front_prev_pinch_dist = dist;
++
++		if (this->config.front_touch_pinch_zoom && std::fabs(ddist) > 0.002f) {
++			this->front_pinch_accum += ddist;
++			if (std::fabs(this->front_pinch_accum) >= 0.055f) {
++				this->front_pinch_active = true;
++				this->front_two_finger_moved = true;
++				if (this->touch_left_held) {
++					this->touch_left_held = false;
++					this->RefreshMouseButtonStates();
++				}
++				if (this->front_pinch_accum > 0.0f) {
++					this->TriggerOneShotAction(ControllerAction::ZoomIn);
++				} else {
++					this->TriggerOneShotAction(ControllerAction::ZoomOut);
++				}
++				this->front_pinch_accum = 0.0f;
++			}
++		}
++
++		if (!this->front_pinch_active && (this->front_fingers[0].total_travel > 0.02f || this->front_fingers[1].total_travel > 0.02f)) {
++			this->front_two_finger_moved = true;
++			if (!this->touch_left_held) {
++				this->touch_left_held = true;
++				this->RefreshMouseButtonStates();
++			}
++			this->MoveCursorSubpixel(move_x * 0.5f, move_y * 0.5f);
++		}
++	}
++}
++
++void ControllerManager::OnFrontFingerUp(uint64_t finger_id, float nx, float ny, uint64_t now_ms)
++{
++	if (this->config.front_touch_mode == FrontTouchMode::Disabled) return;
++
++	TouchFingerState lifted{};
++	bool found = false;
++	for (auto it = this->front_fingers.begin(); it != this->front_fingers.end(); ++it) {
++		if (it->finger_id == finger_id) {
++			lifted = *it;
++			this->front_fingers.erase(it);
++			found = true;
++			break;
++		}
++	}
++	if (!found) return;
++
++	uint64_t duration = (now_ms >= lifted.down_ms) ? (now_ms - lifted.down_ms) : 0;
++
++	if (this->config.front_touch_mode == FrontTouchMode::Direct) {
++		if (this->front_two_finger_active && this->front_fingers.empty()) {
++			if (!this->front_two_finger_moved && duration <= 300 && this->config.front_touch_two_finger_right_click) {
++				this->ScheduleSyntheticClick(true);
++			}
++			this->front_two_finger_active = false;
++			this->front_two_finger_moved = false;
++		}
++		if (this->front_fingers.empty()) {
++			this->touch_left_held = false;
++			this->RefreshMouseButtonStates();
++		}
++		return;
++	}
++
++	/* Touchpad (indirect) mode. */
++	if (this->front_two_finger_active) {
++		if (!this->front_two_finger_moved && !this->front_pinch_active && duration <= 300 && lifted.total_travel < 0.03f && this->config.front_touch_two_finger_right_click) {
++			this->ScheduleSyntheticClick(true);
++			this->front_two_finger_moved = true; // Prevent triggering twice when 2nd finger lifts.
++		}
++		if (this->front_fingers.empty()) {
++			this->front_two_finger_active = false;
++			this->front_two_finger_moved = false;
++			this->front_pinch_active = false;
++			this->touch_left_held = false;
++			this->RefreshMouseButtonStates();
++		}
++		return;
++	}
++
++	if (this->front_double_tap_drag) {
++		this->front_double_tap_drag = false;
++		this->touch_left_held = false;
++		this->RefreshMouseButtonStates();
++		return;
++	}
++
++	if (this->front_fingers.empty() && this->config.front_touch_tap_click && duration <= 280 && lifted.total_travel < 0.025f) {
++		this->last_front_tap_ms = now_ms;
++		this->last_front_tap_x = nx;
++		this->last_front_tap_y = ny;
++		this->ScheduleSyntheticClick(false);
++	}
++}
++
++void ControllerManager::UpdateRearZoneButtons()
++{
++	std::array<bool, 4> zone_active{};
++	for (const auto &f : this->rear_fingers) {
++		switch (f.rear_zone) {
++			case ControllerButton::RearTopLeft:     zone_active[0] = true; break;
++			case ControllerButton::RearTopRight:    zone_active[1] = true; break;
++			case ControllerButton::RearBottomLeft:  zone_active[2] = true; break;
++			case ControllerButton::RearBottomRight: zone_active[3] = true; break;
++			default: break;
++		}
++	}
++
++	static constexpr ControllerButton zones[4] = {
++		ControllerButton::RearTopLeft,
++		ControllerButton::RearTopRight,
++		ControllerButton::RearBottomLeft,
++		ControllerButton::RearBottomRight,
++	};
++
++	for (size_t i = 0; i < 4; ++i) {
++		if (zone_active[i] != this->button_held[to_underlying(zones[i])]) {
++			this->OnButtonStateChanged(zones[i], zone_active[i]);
++		}
++	}
++}
++
++void ControllerManager::OnRearFingerDown(uint64_t finger_id, float nx, float ny, uint64_t now_ms)
++{
++	/* Rear touchpad is strictly ignored when Disabled (the default). */
++	if (this->config.rear_touch_mode == RearTouchMode::Disabled && !this->capture_callback) return;
++
++	TouchFingerState f{};
++	f.finger_id = finger_id;
++	f.start_x = nx;
++	f.start_y = ny;
++	f.x = nx;
++	f.y = ny;
++	f.down_ms = now_ms;
++	f.rear_zone = ControllerConfig::RearZoneFromCoords(nx, ny);
++	this->rear_fingers.push_back(f);
++
++	if (this->capture_callback) {
++		this->OnButtonStateChanged(f.rear_zone, true);
++		return;
++	}
++
++	if (this->config.rear_touch_mode == RearTouchMode::Zones4) {
++		this->UpdateRearZoneButtons();
++	}
++}
++
++void ControllerManager::OnRearFingerMotion(uint64_t finger_id, float nx, float ny, float dx, float dy, uint64_t)
++{
++	if (this->config.rear_touch_mode == RearTouchMode::Disabled) return;
++
++	TouchFingerState *target = nullptr;
++	for (auto &f : this->rear_fingers) {
++		if (f.finger_id == finger_id) {
++			target = &f;
++			break;
++		}
++	}
++	if (target == nullptr) return;
++
++	float step_dx = (dx != 0.0f) ? dx : (nx - target->x);
++	float step_dy = (dy != 0.0f) ? dy : (ny - target->y);
++	target->x = nx;
++	target->y = ny;
++	target->total_travel += std::hypot(step_dx, step_dy);
++
++	float sens = static_cast<float>(this->config.rear_touch_sensitivity) / 100.0f;
++
++	if (this->config.rear_touch_mode == RearTouchMode::Touchpad) {
++		this->MoveCursorSubpixel(
++			step_dx * static_cast<float>(_screen.width) * sens,
++			step_dy * static_cast<float>(_screen.height) * sens
++		);
++	} else if (this->config.rear_touch_mode == RearTouchMode::PanMap) {
++		this->PanViewportSubpixel(
++			-step_dx * static_cast<float>(_screen.width) * sens * 1.4f,
++			-step_dy * static_cast<float>(_screen.height) * sens * 1.4f
++		);
++	}
++}
++
++void ControllerManager::OnRearFingerUp(uint64_t finger_id, float, float, uint64_t now_ms)
++{
++	TouchFingerState lifted{};
++	bool found = false;
++	for (auto it = this->rear_fingers.begin(); it != this->rear_fingers.end(); ++it) {
++		if (it->finger_id == finger_id) {
++			lifted = *it;
++			this->rear_fingers.erase(it);
++			found = true;
++			break;
++		}
++	}
++	if (!found) return;
++
++	if (this->config.rear_touch_mode == RearTouchMode::Zones4) {
++		this->UpdateRearZoneButtons();
++	} else if (this->config.rear_touch_mode == RearTouchMode::Touchpad) {
++		uint64_t duration = (now_ms >= lifted.down_ms) ? (now_ms - lifted.down_ms) : 0;
++		if (this->rear_fingers.empty() && duration <= 280 && lifted.total_travel < 0.025f) {
++			this->ScheduleSyntheticClick(false);
++		}
++	}
++}
++
++#ifdef WITH_SDL3
++bool ControllerManager::HandleSdlEvent(const SDL_Event &ev)
++{
++	switch (ev.type) {
++		case SDL_EVENT_GAMEPAD_ADDED: {
++			SDL_Gamepad *gp = SDL_OpenGamepad(ev.gdevice.which);
++			if (gp != nullptr) {
++				Debug(Facility::Driver, Severity::Info, "SDL3: Gamepad connected '{}' (id={})", SDL_GetGamepadName(gp), ev.gdevice.which);
++				this->open_gamepads.push_back(gp);
++			}
++			return true;
++		}
++
++		case SDL_EVENT_GAMEPAD_REMOVED: {
++			for (auto it = this->open_gamepads.begin(); it != this->open_gamepads.end(); ++it) {
++				if (SDL_GetGamepadID(*it) == ev.gdevice.which) {
++					SDL_CloseGamepad(*it);
++					this->open_gamepads.erase(it);
++					break;
++				}
++			}
++			this->ReleaseAllHeldStates();
++			return true;
++		}
++
++		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
++		case SDL_EVENT_GAMEPAD_BUTTON_UP: {
++			if (auto btn = MapSdlGamepadButton(ev.gbutton.button); btn.has_value()) {
++				this->OnButtonStateChanged(*btn, ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
++			}
++			return true;
++		}
++
++		case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
++			float norm = static_cast<float>(ev.gaxis.value) / 32767.0f;
++			switch (ev.gaxis.axis) {
++				case SDL_GAMEPAD_AXIS_LEFTX:  this->left_stick_x = norm; break;
++				case SDL_GAMEPAD_AXIS_LEFTY:  this->left_stick_y = norm; break;
++				case SDL_GAMEPAD_AXIS_RIGHTX: this->right_stick_x = norm; break;
++				case SDL_GAMEPAD_AXIS_RIGHTY: this->right_stick_y = norm; break;
++				case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: {
++					bool pressed = (norm > 0.45f);
++					if (pressed != this->l2_pressed) {
++						this->l2_pressed = pressed;
++						this->OnButtonStateChanged(ControllerButton::L2, pressed);
++					}
++					break;
++				}
++				case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: {
++					bool pressed = (norm > 0.45f);
++					if (pressed != this->r2_pressed) {
++						this->r2_pressed = pressed;
++						this->OnButtonStateChanged(ControllerButton::R2, pressed);
++					}
++					break;
++				}
++				default: break;
++			}
++			return true;
++		}
++
++		case SDL_EVENT_FINGER_DOWN: {
++			uint64_t now_ms = SDL_GetTicks();
++			if (IsRearTouchDevice(ev.tfinger.touchID)) {
++				this->OnRearFingerDown(ev.tfinger.fingerID, ev.tfinger.x, ev.tfinger.y, now_ms);
++			} else {
++				this->OnFrontFingerDown(ev.tfinger.fingerID, ev.tfinger.x, ev.tfinger.y, now_ms);
++			}
++			return true;
++		}
++
++		case SDL_EVENT_FINGER_MOTION: {
++			uint64_t now_ms = SDL_GetTicks();
++			if (IsRearTouchDevice(ev.tfinger.touchID)) {
++				this->OnRearFingerMotion(ev.tfinger.fingerID, ev.tfinger.x, ev.tfinger.y, ev.tfinger.dx, ev.tfinger.dy, now_ms);
++			} else {
++				this->OnFrontFingerMotion(ev.tfinger.fingerID, ev.tfinger.x, ev.tfinger.y, ev.tfinger.dx, ev.tfinger.dy, now_ms);
++			}
++			return true;
++		}
++
++		case SDL_EVENT_FINGER_UP:
++		case SDL_EVENT_FINGER_CANCELED: {
++			uint64_t now_ms = SDL_GetTicks();
++			if (IsRearTouchDevice(ev.tfinger.touchID)) {
++				this->OnRearFingerUp(ev.tfinger.fingerID, ev.tfinger.x, ev.tfinger.y, now_ms);
++			} else {
++				this->OnFrontFingerUp(ev.tfinger.fingerID, ev.tfinger.x, ev.tfinger.y, now_ms);
++			}
++			return true;
++		}
++
++		default:
++			return false;
++	}
++}
++#endif /* WITH_SDL3 */
++
++void ControllerManager::Tick(float delta_seconds)
++{
++	float dt = Clamp(delta_seconds, 0.0f, 0.1f);
++
++	/* Advance synthetic tap click pulses. */
++	if (this->tap_left_ticks > 0) {
++		--this->tap_left_ticks;
++		if (this->tap_left_ticks == 0) this->RefreshMouseButtonStates();
++	}
++	if (this->tap_right_ticks > 0) {
++		--this->tap_right_ticks;
++		if (this->tap_right_ticks == 0) this->RefreshMouseButtonStates();
++	}
++
++	auto process_stick = [&](StickMode mode, float raw_x, float raw_y, bool invert_y) {
++		if (mode == StickMode::Disabled) return;
++		auto [sx, sy] = ControllerConfig::ApplyStickDeadzoneAndCurve(raw_x, raw_y, this->config.deadzone_percent, invert_y);
++		if (sx == 0.0f && sy == 0.0f) return;
++
++		switch (mode) {
++			case StickMode::MoveCursor: {
++				float speed_px = 120.0f + static_cast<float>(this->config.cursor_speed) * 42.0f;
++				if (this->IsActionHeld(ControllerAction::CursorSlow)) speed_px *= 0.35f;
++				if (this->IsActionHeld(ControllerAction::CursorFast)) speed_px *= 1.85f;
++				this->MoveCursorSubpixel(sx * speed_px * dt, sy * speed_px * dt);
++				break;
++			}
++
++			case StickMode::PanMap: {
++				float pan_px = 180.0f + static_cast<float>(this->config.pan_speed) * 65.0f;
++				if (this->IsActionHeld(ControllerAction::ModifierShift)) pan_px *= 2.2f;
++				this->PanViewportSubpixel(sx * pan_px * dt, sy * pan_px * dt);
++				break;
++			}
++
++			case StickMode::ZoomScroll: {
++				this->zoom_accum += sy * dt * 6.0f;
++				if (this->zoom_accum <= -1.0f) {
++					this->zoom_accum += 1.0f;
++					this->TriggerOneShotAction(ControllerAction::ZoomIn);
++				} else if (this->zoom_accum >= 1.0f) {
++					this->zoom_accum -= 1.0f;
++					this->TriggerOneShotAction(ControllerAction::ZoomOut);
++				}
++				break;
++			}
++
++			default:
++				break;
++		}
++	};
++
++	process_stick(this->config.left_stick_mode, this->left_stick_x, this->left_stick_y, this->config.invert_left_y);
++	process_stick(this->config.right_stick_mode, this->right_stick_x, this->right_stick_y, this->config.invert_right_y);
++}
++
++void LoadControllerFromConfig()
++{
++	if (_controller_file.empty()) return;
++
++	IniFile ini{};
++	ini.LoadFromDisk(_controller_file, Subdirectory::None);
++	ControllerManager::Get().GetConfig().Load(ini);
++}
++
++void SaveControllerToConfig()
++{
++	if (_controller_file.empty()) return;
++
++	IniFile ini{};
++	ini.LoadFromDisk(_controller_file, Subdirectory::None);
++	ControllerManager::Get().GetConfig().Save(ini);
++	ini.SaveToDisk(_controller_file);
++}
+diff --git a/src/controller.h b/src/controller.h
+new file mode 100644
+index 0000000..e4fb652
+--- /dev/null
++++ b/src/controller.h
+@@ -0,0 +1,307 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file controller.h Remappable gamepad and dual-touchscreen input controller. */
++
++#ifndef CONTROLLER_H
++#define CONTROLLER_H
++
++#include "core/enum_type.hpp"
++#include <array>
++#include <cstdint>
++#include <functional>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++struct IniFile;
++#ifdef WITH_SDL3
++union SDL_Event;
++struct SDL_Gamepad;
++#endif
++
++/** Physical gamepad buttons plus PlayStation Vita rear touchpad virtual zones. */
++enum class ControllerButton : uint8_t {
++	Cross = 0,       ///< Bottom face button (PlayStation Cross / Xbox A).
++	Circle,          ///< Right face button (PlayStation Circle / Xbox B).
++	Square,          ///< Left face button (PlayStation Square / Xbox X).
++	Triangle,        ///< Top face button (PlayStation Triangle / Xbox Y).
++	L1,              ///< Left shoulder button (Vita L).
++	R1,              ///< Right shoulder button (Vita R).
++	DpadUp,          ///< D-Pad Up.
++	DpadDown,        ///< D-Pad Down.
++	DpadLeft,        ///< D-Pad Left.
++	DpadRight,       ///< D-Pad Right.
++	Start,           ///< Start / Menu button.
++	Select,          ///< Select / Back button.
++	L2,              ///< Left analog trigger (external gamepads).
++	R2,              ///< Right analog trigger (external gamepads).
++	L3,              ///< Left stick click (external gamepads).
++	R3,              ///< Right stick click (external gamepads).
++	RearTopLeft,     ///< PS Vita rear touchpad top-left zone (unbound by default).
++	RearTopRight,    ///< PS Vita rear touchpad top-right zone (unbound by default).
++	RearBottomLeft,  ///< PS Vita rear touchpad bottom-left zone (unbound by default).
++	RearBottomRight, ///< PS Vita rear touchpad bottom-right zone (unbound by default).
++	End,
++};
++
++/** Bindable OpenTTD actions for controller buttons and rear-touch zones. */
++enum class ControllerAction : uint8_t {
++	None = 0,          ///< Unbound / disabled.
++	LeftClick,         ///< Mouse left click (holdable for drag).
++	RightClick,        ///< Mouse right click (holdable for tooltips / map scroll).
++	MiddleClick,       ///< Mouse middle click.
++	PanUp,             ///< Pan main viewport up (holdable).
++	PanDown,           ///< Pan main viewport down (holdable).
++	PanLeft,           ///< Pan main viewport left (holdable).
++	PanRight,          ///< Pan main viewport right (holdable).
++	ZoomIn,            ///< Zoom in viewport / scroll up.
++	ZoomOut,           ///< Zoom out viewport / scroll down.
++	ModifierCtrl,      ///< Hold Ctrl modifier (shared orders, auto-signals, station join).
++	ModifierShift,     ///< Hold Shift modifier (cost estimation, fast pan).
++	CursorSlow,        ///< Hold for precision slow cursor movement.
++	CursorFast,        ///< Hold for fast cursor movement.
++	Pause,             ///< Toggle pause.
++	FastForward,       ///< Hold for fast-forward speed.
++	EscapeCancel,      ///< Escape / cancel active tool / close top window.
++	CloseAllWindows,   ///< Close all non-sticky windows.
++	ToggleSmallMap,    ///< Open/toggle small map.
++	ToggleTransparency,///< Toggle transparency options.
++	ShowControlsMenu,  ///< Open the in-game Controls remapping menu.
++	ShowGameOptions,   ///< Open Game Options window.
++	SaveGame,          ///< Open Save Game / Save Scenario dialog.
++	OnScreenKeyboard,  ///< Open on-screen keyboard for focused text field.
++	BuildRail,         ///< Open Rail construction toolbar.
++	BuildRoad,         ///< Open Road construction toolbar.
++	BuildWater,        ///< Open Docks/Canals construction toolbar.
++	BuildAir,          ///< Open Airport construction toolbar.
++	Terraform,         ///< Open Landscaping toolbar.
++	Demolish,          ///< Select Demolish / Clear Land tool.
++	ConfirmEnter,      ///< Press Return / Confirm.
++	CenterCursor,      ///< Center mouse cursor on screen.
++	End,
++};
++
++/** Behavior of an analog thumbstick. */
++enum class StickMode : uint8_t {
++	Disabled = 0, ///< Stick ignored.
++	MoveCursor,   ///< Moves mouse cursor smoothly.
++	PanMap,       ///< Pans main game viewport smoothly.
++	ZoomScroll,   ///< Vertical axis zooms/scrolls.
++	End,
++};
++
++/** Behavior of the front touchscreen. */
++enum class FrontTouchMode : uint8_t {
++	Disabled = 0, ///< Front touch ignored.
++	Touchpad,     ///< Indirect laptop-style trackpad (1-finger move/tap, 2-finger right-click/drag/pinch).
++	Direct,       ///< Direct absolute touch (touch moves cursor and clicks, 2-finger pan/right-click).
++	End,
++};
++
++/** Behavior of the rear touchpad (PlayStation Vita back touch panel). */
++enum class RearTouchMode : uint8_t {
++	Disabled = 0, ///< Disabled / unbound (default).
++	Zones4,       ///< 4 independent virtual button zones (Top-Left, Top-Right, Bottom-Left, Bottom-Right).
++	Touchpad,     ///< Indirect cursor movement on rear touchpad.
++	PanMap,       ///< Slide on rear touchpad to pan map.
++	End,
++};
++
++/** Persistent user configuration for controller and dual-touchscreen input. */
++struct ControllerConfig {
++	static constexpr size_t NUM_BUTTONS = to_underlying(ControllerButton::End);
++
++	std::array<ControllerAction, NUM_BUTTONS> bindings{};
++
++	StickMode left_stick_mode = StickMode::MoveCursor;
++	StickMode right_stick_mode = StickMode::PanMap;
++	uint8_t cursor_speed = 8;           ///< 1..20
++	uint8_t pan_speed = 8;              ///< 1..20
++	uint8_t deadzone_percent = 18;      ///< 5..45
++	bool invert_left_y = false;
++	bool invert_right_y = false;
++
++	FrontTouchMode front_touch_mode = FrontTouchMode::Touchpad;
++	uint8_t front_touch_sensitivity = 120; ///< 50..250 (%)
++	bool front_touch_tap_click = true;
++	bool front_touch_two_finger_right_click = true;
++	bool front_touch_pinch_zoom = true;
++
++	RearTouchMode rear_touch_mode = RearTouchMode::Disabled; ///< Unbound by default.
++	uint8_t rear_touch_sensitivity = 100;  ///< 50..250 (%)
++
++	ControllerConfig() { this->ResetToDefaults(); }
++
++	void ResetToDefaults();
++	void Load(const IniFile &ini);
++	void Save(IniFile &ini) const;
++
++	ControllerAction GetBinding(ControllerButton button) const
++	{
++		return this->bindings[to_underlying(button)];
++	}
++
++	void SetBinding(ControllerButton button, ControllerAction action)
++	{
++		this->bindings[to_underlying(button)] = action;
++	}
++
++	/** Map normalized rear touchpad coordinates [0, 1] x [0, 1] to a 4-zone button. */
++	static ControllerButton RearZoneFromCoords(float nx, float ny);
++
++	/** Apply radial deadzone and smooth quadratic response curve to raw [-1, 1] stick input. */
++	static std::pair<float, float> ApplyStickDeadzoneAndCurve(float raw_x, float raw_y, uint8_t deadzone_percent, bool invert_y);
++};
++
++std::string_view ControllerButtonConfigName(ControllerButton button);
++std::string_view ControllerButtonDisplayName(ControllerButton button);
++std::optional<ControllerButton> ParseControllerButton(std::string_view name);
++
++std::string_view ControllerActionConfigName(ControllerAction action);
++std::string_view ControllerActionDisplayName(ControllerAction action);
++std::optional<ControllerAction> ParseControllerAction(std::string_view name);
++
++std::string_view StickModeConfigName(StickMode mode);
++std::string_view StickModeDisplayName(StickMode mode);
++std::optional<StickMode> ParseStickMode(std::string_view name);
++
++std::string_view FrontTouchModeConfigName(FrontTouchMode mode);
++std::string_view FrontTouchModeDisplayName(FrontTouchMode mode);
++std::optional<FrontTouchMode> ParseFrontTouchMode(std::string_view name);
++
++std::string_view RearTouchModeConfigName(RearTouchMode mode);
++std::string_view RearTouchModeDisplayName(RearTouchMode mode);
++std::optional<RearTouchMode> ParseRearTouchMode(std::string_view name);
++
++/** Active touch finger state. */
++struct TouchFingerState {
++	uint64_t finger_id = 0;
++	float start_x = 0.0f;
++	float start_y = 0.0f;
++	float x = 0.0f;
++	float y = 0.0f;
++	float total_travel = 0.0f;
++	uint64_t down_ms = 0;
++	ControllerButton rear_zone = ControllerButton::End;
++};
++
++/** Runtime manager for SDL3 gamepads, front touchscreen, and rear touchpad. */
++class ControllerManager {
++public:
++	static ControllerManager &Get();
++
++	ControllerConfig &GetConfig() { return this->config; }
++	const ControllerConfig &GetConfig() const { return this->config; }
++
++	void Initialize();
++	void Shutdown();
++
++#ifdef WITH_SDL3
++	/** Process an SDL3 gamepad or touch event. Returns true if consumed. */
++	bool HandleSdlEvent(const SDL_Event &ev);
++#endif
++
++	/** Advance continuous analog stick, tap-pulse, and gesture processing. */
++	void Tick(float delta_seconds);
++
++	/** Query whether a holdable controller action is currently active. */
++	bool IsActionHeld(ControllerAction action) const;
++
++	/** Start interactive button/rear-zone capture for the in-game remapping UI. */
++	void StartCapture(std::function<void(ControllerButton)> callback);
++	void CancelCapture();
++	bool IsCapturing() const { return static_cast<bool>(this->capture_callback); }
++
++	/** Most recently pressed button/zone (for live input monitor in Controls UI). */
++	std::optional<ControllerButton> GetLastPressedButton() const { return this->last_pressed_button; }
++
++	/** Reset all held virtual states (e.g., when changing modes or resetting defaults). */
++	void ReleaseAllHeldStates();
++
++	/** Public helpers used by both SDL3 events and unit tests. */
++	void OnButtonStateChanged(ControllerButton button, bool pressed);
++	void OnFrontFingerDown(uint64_t finger_id, float nx, float ny, uint64_t now_ms);
++	void OnFrontFingerMotion(uint64_t finger_id, float nx, float ny, float dx, float dy, uint64_t now_ms);
++	void OnFrontFingerUp(uint64_t finger_id, float nx, float ny, uint64_t now_ms);
++	void OnRearFingerDown(uint64_t finger_id, float nx, float ny, uint64_t now_ms);
++	void OnRearFingerMotion(uint64_t finger_id, float nx, float ny, float dx, float dy, uint64_t now_ms);
++	void OnRearFingerUp(uint64_t finger_id, float nx, float ny, uint64_t now_ms);
++
++private:
++	ControllerManager() = default;
++
++	void RefreshMouseButtonStates();
++	void TriggerOneShotAction(ControllerAction action);
++	void MoveCursorSubpixel(float dx, float dy);
++	void PanViewportSubpixel(float dx, float dy);
++	void ScheduleSyntheticClick(bool right_button);
++	void UpdateRearZoneButtons();
++	void OpenConnectedGamepads();
++	void CloseAllGamepads();
++
++	ControllerConfig config{};
++
++	std::array<bool, ControllerConfig::NUM_BUTTONS> button_held{};
++	std::optional<ControllerButton> last_pressed_button{};
++	std::function<void(ControllerButton)> capture_callback{};
++
++	/* Normalized analog stick values [-1.0, 1.0]. */
++	float left_stick_x = 0.0f;
++	float left_stick_y = 0.0f;
++	float right_stick_x = 0.0f;
++	float right_stick_y = 0.0f;
++	bool l2_pressed = false;
++	bool r2_pressed = false;
++
++	/* Sub-pixel accumulators for smooth low-speed analog movement. */
++	float cursor_accum_x = 0.0f;
++	float cursor_accum_y = 0.0f;
++	float pan_accum_x = 0.0f;
++	float pan_accum_y = 0.0f;
++	float zoom_accum = 0.0f;
++
++	/* Virtual mouse button states owned by controller + touch. */
++	bool applied_left_down = false;
++	bool applied_right_down = false;
++	bool applied_middle_down = false;
++
++	/* Touch-driven held states and brief tap pulse counters (in ticks). */
++	bool touch_left_held = false;
++	bool touch_right_held = false;
++	uint8_t tap_left_ticks = 0;
++	uint8_t tap_right_ticks = 0;
++
++	/* Front touchscreen gesture state. */
++	std::vector<TouchFingerState> front_fingers{};
++	uint64_t last_front_tap_ms = 0;
++	float last_front_tap_x = 0.0f;
++	float last_front_tap_y = 0.0f;
++	bool front_double_tap_drag = false;
++	bool front_two_finger_active = false;
++	bool front_two_finger_moved = false;
++	bool front_pinch_active = false;
++	float front_prev_pinch_dist = 0.0f;
++	float front_pinch_accum = 0.0f;
++
++	/* Rear touchpad state. */
++	std::vector<TouchFingerState> rear_fingers{};
++
++#ifdef WITH_SDL3
++	std::vector<SDL_Gamepad *> open_gamepads{};
++#endif
++};
++
++extern std::string _controller_file;
++
++void LoadControllerFromConfig();
++void SaveControllerToConfig();
++void ShowControllerSettingsWindow();
++
++#endif /* CONTROLLER_H */
+diff --git a/src/controller_gui.cpp b/src/controller_gui.cpp
+new file mode 100644
+index 0000000..787bad3
+--- /dev/null
++++ b/src/controller_gui.cpp
+@@ -0,0 +1,834 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file controller_gui.cpp In-game GUI for remapping controller buttons, sticks, and front/rear touch. */
++
++#include "stdafx.h"
++#include "controller.h"
++#include "core/geometry_func.hpp"
++#include "dropdown_common_type.h"
++#include "dropdown_func.h"
++#include "dropdown_type.h"
++#include "gfx_func.h"
++#include "gui.h"
++#include "slider_func.h"
++#include "sound_func.h"
++#include "strings_func.h"
++#include "window_func.h"
++#include "window_gui.h"
++
++#include "widgets/controller_widget.h"
++#include "table/strings.h"
++
++#include "safeguards.h"
++
++static constexpr Colours CTRL_BG = Colours::Mauve;
++static constexpr Colours CTRL_BTN = Colours::Yellow;
++static constexpr TextColour CTRL_FRAME = TextColour::Orange;
++static constexpr TextColour CTRL_LABEL = TextColour::LightBlue;
++
++/** Physical buttons shown in the Buttons tab (rear touch zones live on the Rear Touch tab). */
++static constexpr std::array<ControllerButton, 16> _physical_buttons = {
++	ControllerButton::Cross,
++	ControllerButton::Circle,
++	ControllerButton::Square,
++	ControllerButton::Triangle,
++	ControllerButton::L1,
++	ControllerButton::R1,
++	ControllerButton::DpadUp,
++	ControllerButton::DpadDown,
++	ControllerButton::DpadLeft,
++	ControllerButton::DpadRight,
++	ControllerButton::Start,
++	ControllerButton::Select,
++	ControllerButton::L2,
++	ControllerButton::R2,
++	ControllerButton::L3,
++	ControllerButton::R3,
++};
++
++static DropDownList BuildActionDropDownList()
++{
++	DropDownList list;
++	for (uint8_t i = 0; i < to_underlying(ControllerAction::End); ++i) {
++		ControllerAction act = static_cast<ControllerAction>(i);
++		list.push_back(MakeDropDownListStringItem(std::string{ControllerActionDisplayName(act)}, i));
++	}
++	return list;
++}
++
++static DropDownList BuildStickModeDropDownList()
++{
++	DropDownList list;
++	for (uint8_t i = 0; i < to_underlying(StickMode::End); ++i) {
++		StickMode mode = static_cast<StickMode>(i);
++		list.push_back(MakeDropDownListStringItem(std::string{StickModeDisplayName(mode)}, i));
++	}
++	return list;
++}
++
++static DropDownList BuildFrontTouchModeDropDownList()
++{
++	DropDownList list;
++	for (uint8_t i = 0; i < to_underlying(FrontTouchMode::End); ++i) {
++		FrontTouchMode mode = static_cast<FrontTouchMode>(i);
++		list.push_back(MakeDropDownListStringItem(std::string{FrontTouchModeDisplayName(mode)}, i));
++	}
++	return list;
++}
++
++static DropDownList BuildRearTouchModeDropDownList()
++{
++	DropDownList list;
++	for (uint8_t i = 0; i < to_underlying(RearTouchMode::End); ++i) {
++		RearTouchMode mode = static_cast<RearTouchMode>(i);
++		list.push_back(MakeDropDownListStringItem(std::string{RearTouchModeDisplayName(mode)}, i));
++	}
++	return list;
++}
++
++struct ControllerSettingsWindow : public Window {
++	Scrollbar *vscroll = nullptr;
++	int row_height = 0;
++	size_t selected_row = 0;
++	bool saved_flash = false;
++	std::optional<ControllerButton> last_seen_button{};
++	static inline WidgetID active_tab = WID_CS_TAB_BUTTONS;
++
++	ControllerSettingsWindow(WindowDesc &desc) : Window(desc)
++	{
++		this->CreateNestedTree();
++		this->vscroll = this->GetScrollbar(WID_CS_BUTTON_SCROLLBAR);
++		this->FinishInitNested(0);
++
++		this->vscroll->SetCount(std::size(_physical_buttons));
++		this->SetTab(ControllerSettingsWindow::active_tab);
++		this->RefreshWidgetStates();
++	}
++
++	void Close(int data = 0) override
++	{
++		ControllerManager::Get().CancelCapture();
++		SaveControllerToConfig();
++		this->Window::Close(data);
++	}
++
++	void OnInit() override
++	{
++		this->row_height = GetCharacterHeight(FontSize::Normal) + WidgetDimensions::scaled.vsep_normal + 2;
++	}
++
++	ControllerButton SelectedPhysicalButton() const
++	{
++		if (this->selected_row >= std::size(_physical_buttons)) return ControllerButton::Cross;
++		return _physical_buttons[this->selected_row];
++	}
++
++	void RefreshWidgetStates()
++	{
++		const ControllerConfig &cfg = ControllerManager::Get().GetConfig();
++
++		this->SetWidgetLoweredState(WID_CS_INVERT_LEFT_Y, cfg.invert_left_y);
++		this->SetWidgetLoweredState(WID_CS_INVERT_RIGHT_Y, cfg.invert_right_y);
++
++		bool front_enabled = (cfg.front_touch_mode != FrontTouchMode::Disabled);
++		bool front_touchpad = (cfg.front_touch_mode == FrontTouchMode::Touchpad);
++		this->SetWidgetDisabledState(WID_CS_FRONT_TAP_CLICK, !front_touchpad);
++		this->SetWidgetDisabledState(WID_CS_FRONT_TWO_FINGER, !front_enabled);
++		this->SetWidgetDisabledState(WID_CS_FRONT_PINCH_ZOOM, !front_touchpad);
++		this->SetWidgetLoweredState(WID_CS_FRONT_TAP_CLICK, cfg.front_touch_tap_click);
++		this->SetWidgetLoweredState(WID_CS_FRONT_TWO_FINGER, cfg.front_touch_two_finger_right_click);
++		this->SetWidgetLoweredState(WID_CS_FRONT_PINCH_ZOOM, cfg.front_touch_pinch_zoom);
++
++		bool rear_zones = (cfg.rear_touch_mode == RearTouchMode::Zones4);
++		this->SetWidgetDisabledState(WID_CS_REAR_TL_DROPDOWN, !rear_zones);
++		this->SetWidgetDisabledState(WID_CS_REAR_TR_DROPDOWN, !rear_zones);
++		this->SetWidgetDisabledState(WID_CS_REAR_BL_DROPDOWN, !rear_zones);
++		this->SetWidgetDisabledState(WID_CS_REAR_BR_DROPDOWN, !rear_zones);
++
++		bool capturing = ControllerManager::Get().IsCapturing();
++		this->SetWidgetLoweredState(WID_CS_DETECT_BUTTON, capturing);
++		this->SetWidgetLoweredState(WID_CS_REAR_DETECT_BUTTON, capturing);
++
++		this->SetDirty();
++	}
++
++	void SetTab(WidgetID tab)
++	{
++		ControllerManager::Get().CancelCapture();
++		this->SetWidgetsLoweredState(false, WID_CS_TAB_BUTTONS, WID_CS_TAB_STICKS, WID_CS_TAB_FRONT_TOUCH, WID_CS_TAB_REAR_TOUCH);
++		this->LowerWidget(tab);
++		ControllerSettingsWindow::active_tab = tab;
++
++		int plane = 0;
++		switch (tab) {
++			case WID_CS_TAB_BUTTONS:     plane = 0; break;
++			case WID_CS_TAB_STICKS:      plane = 1; break;
++			case WID_CS_TAB_FRONT_TOUCH: plane = 2; break;
++			case WID_CS_TAB_REAR_TOUCH:  plane = 3; break;
++			default: NOT_REACHED();
++		}
++
++		this->GetWidget<NWidgetStacked>(WID_CS_TAB_SELECTION)->SetDisplayedPlane(plane);
++		this->RefreshWidgetStates();
++	}
++
++	void OnRealtimeTick(uint) override
++	{
++		auto last = ControllerManager::Get().GetLastPressedButton();
++		if (last != this->last_seen_button) {
++			this->last_seen_button = last;
++			this->SetWidgetDirty(WID_CS_STATUS_TEXT);
++		}
++	}
++
++	void OnResize() override
++	{
++		this->vscroll->SetCapacityFromWidget(this, WID_CS_BUTTON_LIST, WidgetDimensions::scaled.framerect.Vertical());
++	}
++
++	void UpdateWidgetSize(WidgetID widget, Dimension &size, const Dimension &padding, Dimension &fill, Dimension &resize) override
++	{
++		switch (widget) {
++			case WID_CS_BUTTON_LIST:
++				fill.height = resize.height = this->row_height;
++				resize.width = 1;
++				size.width = std::max<uint>(size.width, 460);
++				size.height = 8 * this->row_height + WidgetDimensions::scaled.framerect.Vertical();
++				break;
++
++			case WID_CS_ACTION_DROPDOWN:
++			case WID_CS_REAR_TL_DROPDOWN:
++			case WID_CS_REAR_TR_DROPDOWN:
++			case WID_CS_REAR_BL_DROPDOWN:
++			case WID_CS_REAR_BR_DROPDOWN:
++				size.width = std::max(size.width, GetDropDownListDimension(BuildActionDropDownList()).width + padding.width);
++				break;
++
++			case WID_CS_LEFT_STICK_DROPDOWN:
++			case WID_CS_RIGHT_STICK_DROPDOWN:
++				size.width = std::max(size.width, GetDropDownListDimension(BuildStickModeDropDownList()).width + padding.width);
++				break;
++
++			case WID_CS_FRONT_MODE_DROPDOWN:
++				size.width = std::max(size.width, GetDropDownListDimension(BuildFrontTouchModeDropDownList()).width + padding.width);
++				break;
++
++			case WID_CS_REAR_MODE_DROPDOWN:
++				size.width = std::max(size.width, GetDropDownListDimension(BuildRearTouchModeDropDownList()).width + padding.width);
++				break;
++
++			case WID_CS_FRONT_GESTURE_HELP:
++			case WID_CS_REAR_HELP:
++				size.height = 3 * GetCharacterHeight(FontSize::Normal) + WidgetDimensions::scaled.vsep_normal;
++				break;
++
++			default:
++				break;
++		}
++	}
++
++	std::string GetToggleLabel(StringID label, bool value) const
++	{
++		return GetString(STR_GAME_OPTIONS_SETTING, label, value ? STR_CONFIG_SETTING_ON : STR_CONFIG_SETTING_OFF);
++	}
++
++	std::string GetWidgetString(WidgetID widget, StringID stringid) const override
++	{
++		const ControllerConfig &cfg = ControllerManager::Get().GetConfig();
++
++		switch (widget) {
++			case WID_CS_SELECTED_BUTTON_LABEL:
++				return std::string{ControllerButtonDisplayName(this->SelectedPhysicalButton())};
++
++			case WID_CS_ACTION_DROPDOWN:
++				return std::string{ControllerActionDisplayName(cfg.GetBinding(this->SelectedPhysicalButton()))};
++
++			case WID_CS_LEFT_STICK_DROPDOWN:
++				return std::string{StickModeDisplayName(cfg.left_stick_mode)};
++
++			case WID_CS_RIGHT_STICK_DROPDOWN:
++				return std::string{StickModeDisplayName(cfg.right_stick_mode)};
++
++			case WID_CS_CURSOR_SPEED_VALUE:
++				return fmt::format("{}", cfg.cursor_speed);
++
++			case WID_CS_PAN_SPEED_VALUE:
++				return fmt::format("{}", cfg.pan_speed);
++
++			case WID_CS_DEADZONE_VALUE:
++				return fmt::format("{}%", cfg.deadzone_percent);
++
++			case WID_CS_INVERT_LEFT_Y_TEXT:
++				return this->GetToggleLabel(STR_CONTROLS_INVERT_LEFT_Y, cfg.invert_left_y);
++
++			case WID_CS_INVERT_RIGHT_Y_TEXT:
++				return this->GetToggleLabel(STR_CONTROLS_INVERT_RIGHT_Y, cfg.invert_right_y);
++
++			case WID_CS_FRONT_MODE_DROPDOWN:
++				return std::string{FrontTouchModeDisplayName(cfg.front_touch_mode)};
++
++			case WID_CS_FRONT_SENS_VALUE:
++				return fmt::format("{}%", cfg.front_touch_sensitivity);
++
++			case WID_CS_FRONT_TAP_CLICK_TEXT:
++				return this->GetToggleLabel(STR_CONTROLS_FRONT_TAP_CLICK, cfg.front_touch_tap_click);
++
++			case WID_CS_FRONT_TWO_FINGER_TEXT:
++				return this->GetToggleLabel(STR_CONTROLS_FRONT_TWO_FINGER_RCLICK, cfg.front_touch_two_finger_right_click);
++
++			case WID_CS_FRONT_PINCH_ZOOM_TEXT:
++				return this->GetToggleLabel(STR_CONTROLS_FRONT_PINCH_ZOOM, cfg.front_touch_pinch_zoom);
++
++			case WID_CS_REAR_MODE_DROPDOWN:
++				return std::string{RearTouchModeDisplayName(cfg.rear_touch_mode)};
++
++			case WID_CS_REAR_SENS_VALUE:
++				return fmt::format("{}%", cfg.rear_touch_sensitivity);
++
++			case WID_CS_REAR_TL_DROPDOWN:
++				return std::string{ControllerActionDisplayName(cfg.GetBinding(ControllerButton::RearTopLeft))};
++
++			case WID_CS_REAR_TR_DROPDOWN:
++				return std::string{ControllerActionDisplayName(cfg.GetBinding(ControllerButton::RearTopRight))};
++
++			case WID_CS_REAR_BL_DROPDOWN:
++				return std::string{ControllerActionDisplayName(cfg.GetBinding(ControllerButton::RearBottomLeft))};
++
++			case WID_CS_REAR_BR_DROPDOWN:
++				return std::string{ControllerActionDisplayName(cfg.GetBinding(ControllerButton::RearBottomRight))};
++
++			case WID_CS_STATUS_TEXT:
++				if (ControllerManager::Get().IsCapturing()) {
++					return GetString(STR_CONTROLS_STATUS_LISTENING);
++				}
++				if (this->saved_flash) {
++					return GetString(STR_CONTROLS_STATUS_SAVED);
++				}
++				if (this->last_seen_button.has_value()) {
++					return GetString(STR_CONTROLS_STATUS_LAST_INPUT, std::string{ControllerButtonDisplayName(*this->last_seen_button)});
++				}
++				return GetString(STR_CONTROLS_STATUS_READY);
++
++			default:
++				return this->Window::GetWidgetString(widget, stringid);
++		}
++	}
++
++	void DrawWidget(const Rect &r, WidgetID widget) const override
++	{
++		const ControllerConfig &cfg = ControllerManager::Get().GetConfig();
++
++		switch (widget) {
++			case WID_CS_BUTTON_LIST: {
++				Rect tr = r.Shrink(WidgetDimensions::scaled.framerect);
++				int y = tr.top;
++				int split_x = tr.left + (tr.Width() * 45) / 100;
++
++				auto [first, last] = this->vscroll->GetVisibleRangeIterators(_physical_buttons);
++				for (auto it = first; it != last; ++it) {
++					size_t row = static_cast<size_t>(std::distance(std::begin(_physical_buttons), it));
++					ControllerButton btn = *it;
++					ControllerAction act = cfg.GetBinding(btn);
++
++					Rect row_rect{tr.left, y, tr.right, y + this->row_height - 1};
++					if (row == this->selected_row) {
++						GfxFillRect(row_rect, PC_DARK_BLUE);
++					}
++
++					TextColour btn_col = (row == this->selected_row) ? TextColour::White : TextColour::Gold;
++					TextColour act_col = (act == ControllerAction::None) ? TextColour::Grey : ((row == this->selected_row) ? TextColour::Yellow : TextColour::White);
++
++					int text_y = y + (this->row_height - GetCharacterHeight(FontSize::Normal)) / 2;
++					DrawString(tr.left + 4, split_x - 4, text_y, std::string{ControllerButtonDisplayName(btn)}, btn_col);
++					DrawString(split_x + 4, tr.right - 4, text_y, std::string{ControllerActionDisplayName(act)}, act_col);
++
++					y += this->row_height;
++				}
++				break;
++			}
++
++			case WID_CS_CURSOR_SPEED_SLIDER:
++				DrawSliderWidget(r, CTRL_BG, CTRL_BTN, TextColour::Black, 1, 20, 0, cfg.cursor_speed, nullptr);
++				break;
++
++			case WID_CS_PAN_SPEED_SLIDER:
++				DrawSliderWidget(r, CTRL_BG, CTRL_BTN, TextColour::Black, 1, 20, 0, cfg.pan_speed, nullptr);
++				break;
++
++			case WID_CS_DEADZONE_SLIDER:
++				DrawSliderWidget(r, CTRL_BG, CTRL_BTN, TextColour::Black, 5, 45, 0, cfg.deadzone_percent, nullptr);
++				break;
++
++			case WID_CS_FRONT_SENS_SLIDER:
++				DrawSliderWidget(r, CTRL_BG, CTRL_BTN, TextColour::Black, 50, 250, 0, cfg.front_touch_sensitivity, nullptr);
++				break;
++
++			case WID_CS_REAR_SENS_SLIDER:
++				DrawSliderWidget(r, CTRL_BG, CTRL_BTN, TextColour::Black, 50, 250, 0, cfg.rear_touch_sensitivity, nullptr);
++				break;
++
++			case WID_CS_FRONT_GESTURE_HELP: {
++				StringID help = STR_CONTROLS_FRONT_HELP_TOUCHPAD;
++				if (cfg.front_touch_mode == FrontTouchMode::Direct) help = STR_CONTROLS_FRONT_HELP_DIRECT;
++				else if (cfg.front_touch_mode == FrontTouchMode::Disabled) help = STR_CONTROLS_FRONT_HELP_DISABLED;
++				DrawStringMultiLine(r, GetString(help), TextColour::White);
++				break;
++			}
++
++			case WID_CS_REAR_HELP: {
++				StringID help = STR_CONTROLS_REAR_HELP_DISABLED;
++				if (cfg.rear_touch_mode == RearTouchMode::Zones4) help = STR_CONTROLS_REAR_HELP_ZONES;
++				else if (cfg.rear_touch_mode == RearTouchMode::Touchpad) help = STR_CONTROLS_REAR_HELP_TOUCHPAD;
++				else if (cfg.rear_touch_mode == RearTouchMode::PanMap) help = STR_CONTROLS_REAR_HELP_PAN;
++				DrawStringMultiLine(r, GetString(help), TextColour::White);
++				break;
++			}
++
++			default:
++				break;
++		}
++	}
++
++	void BeginInteractiveDetect()
++	{
++		ControllerManager &mgr = ControllerManager::Get();
++		if (mgr.IsCapturing()) {
++			mgr.CancelCapture();
++			this->RefreshWidgetStates();
++			return;
++		}
++
++		this->saved_flash = false;
++		mgr.StartCapture([this](ControllerButton detected) {
++			/* Check if window is still alive before touching members. */
++			Window *w = FindWindowById(WindowClass::ControllerSettings, 0);
++			if (w != this) return;
++
++			this->last_seen_button = detected;
++
++			/* Jump to matching physical button row or Rear Touch tab. */
++			bool found_physical = false;
++			for (size_t i = 0; i < std::size(_physical_buttons); ++i) {
++				if (_physical_buttons[i] == detected) {
++					this->selected_row = i;
++					this->vscroll->ScrollTowards(static_cast<int>(i));
++					if (ControllerSettingsWindow::active_tab != WID_CS_TAB_BUTTONS) {
++						this->SetTab(WID_CS_TAB_BUTTONS);
++					}
++					found_physical = true;
++					break;
++				}
++			}
++
++			if (!found_physical) {
++				if (ControllerSettingsWindow::active_tab != WID_CS_TAB_REAR_TOUCH) {
++					this->SetTab(WID_CS_TAB_REAR_TOUCH);
++				}
++			}
++
++			SndConfirmBeep();
++			this->RefreshWidgetStates();
++		});
++		this->RefreshWidgetStates();
++	}
++
++	void HandleSliderClick(Point pt, WidgetID widget)
++	{
++		ControllerConfig &cfg = ControllerManager::Get().GetConfig();
++		const Rect r = this->GetWidget<NWidgetBase>(widget)->GetCurrentRect();
++		bool changed = false;
++
++		switch (widget) {
++			case WID_CS_CURSOR_SPEED_SLIDER:
++				changed = ClickSliderWidget(r, pt, 1, 20, 0, cfg.cursor_speed);
++				break;
++			case WID_CS_PAN_SPEED_SLIDER:
++				changed = ClickSliderWidget(r, pt, 1, 20, 0, cfg.pan_speed);
++				break;
++			case WID_CS_DEADZONE_SLIDER:
++				changed = ClickSliderWidget(r, pt, 5, 45, 0, cfg.deadzone_percent);
++				break;
++			case WID_CS_FRONT_SENS_SLIDER:
++				changed = ClickSliderWidget(r, pt, 50, 250, 0, cfg.front_touch_sensitivity);
++				break;
++			case WID_CS_REAR_SENS_SLIDER:
++				changed = ClickSliderWidget(r, pt, 50, 250, 0, cfg.rear_touch_sensitivity);
++				break;
++			default:
++				break;
++		}
++
++		if (changed) {
++			this->saved_flash = false;
++			this->SetDirty();
++		}
++	}
++
++	void OnClick(Point pt, WidgetID widget, int click_count) override
++	{
++		ControllerConfig &cfg = ControllerManager::Get().GetConfig();
++		this->saved_flash = false;
++
++		switch (widget) {
++			case WID_CS_TAB_BUTTONS:
++			case WID_CS_TAB_STICKS:
++			case WID_CS_TAB_FRONT_TOUCH:
++			case WID_CS_TAB_REAR_TOUCH:
++				SndClickBeep();
++				this->SetTab(widget);
++				break;
++
++			case WID_CS_BUTTON_LIST: {
++				auto row = this->vscroll->GetScrolledRowFromWidget(pt.y, this, WID_CS_BUTTON_LIST, WidgetDimensions::scaled.framerect.top);
++				if (row >= 0 && static_cast<size_t>(row) < std::size(_physical_buttons)) {
++					this->selected_row = static_cast<size_t>(row);
++					this->SetDirty();
++					if (click_count > 1) {
++						ShowDropDownList(this, BuildActionDropDownList(), to_underlying(cfg.GetBinding(this->SelectedPhysicalButton())), WID_CS_ACTION_DROPDOWN);
++					}
++				}
++				break;
++			}
++
++			case WID_CS_ACTION_DROPDOWN:
++				ShowDropDownList(this, BuildActionDropDownList(), to_underlying(cfg.GetBinding(this->SelectedPhysicalButton())), widget);
++				break;
++
++			case WID_CS_DETECT_BUTTON:
++			case WID_CS_REAR_DETECT_BUTTON:
++				SndClickBeep();
++				this->BeginInteractiveDetect();
++				break;
++
++			case WID_CS_UNBIND_BUTTON:
++				SndClickBeep();
++				cfg.SetBinding(this->SelectedPhysicalButton(), ControllerAction::None);
++				ControllerManager::Get().ReleaseAllHeldStates();
++				this->SetDirty();
++				break;
++
++			case WID_CS_LEFT_STICK_DROPDOWN:
++				ShowDropDownList(this, BuildStickModeDropDownList(), to_underlying(cfg.left_stick_mode), widget);
++				break;
++
++			case WID_CS_RIGHT_STICK_DROPDOWN:
++				ShowDropDownList(this, BuildStickModeDropDownList(), to_underlying(cfg.right_stick_mode), widget);
++				break;
++
++			case WID_CS_CURSOR_SPEED_SLIDER:
++			case WID_CS_PAN_SPEED_SLIDER:
++			case WID_CS_DEADZONE_SLIDER:
++			case WID_CS_FRONT_SENS_SLIDER:
++			case WID_CS_REAR_SENS_SLIDER:
++				this->HandleSliderClick(pt, widget);
++				break;
++
++			case WID_CS_INVERT_LEFT_Y:
++				cfg.invert_left_y = !cfg.invert_left_y;
++				this->RefreshWidgetStates();
++				break;
++
++			case WID_CS_INVERT_RIGHT_Y:
++				cfg.invert_right_y = !cfg.invert_right_y;
++				this->RefreshWidgetStates();
++				break;
++
++			case WID_CS_FRONT_MODE_DROPDOWN:
++				ShowDropDownList(this, BuildFrontTouchModeDropDownList(), to_underlying(cfg.front_touch_mode), widget);
++				break;
++
++			case WID_CS_FRONT_TAP_CLICK:
++				cfg.front_touch_tap_click = !cfg.front_touch_tap_click;
++				this->RefreshWidgetStates();
++				break;
++
++			case WID_CS_FRONT_TWO_FINGER:
++				cfg.front_touch_two_finger_right_click = !cfg.front_touch_two_finger_right_click;
++				this->RefreshWidgetStates();
++				break;
++
++			case WID_CS_FRONT_PINCH_ZOOM:
++				cfg.front_touch_pinch_zoom = !cfg.front_touch_pinch_zoom;
++				this->RefreshWidgetStates();
++				break;
++
++			case WID_CS_REAR_MODE_DROPDOWN:
++				ShowDropDownList(this, BuildRearTouchModeDropDownList(), to_underlying(cfg.rear_touch_mode), widget);
++				break;
++
++			case WID_CS_REAR_TL_DROPDOWN:
++				ShowDropDownList(this, BuildActionDropDownList(), to_underlying(cfg.GetBinding(ControllerButton::RearTopLeft)), widget);
++				break;
++
++			case WID_CS_REAR_TR_DROPDOWN:
++				ShowDropDownList(this, BuildActionDropDownList(), to_underlying(cfg.GetBinding(ControllerButton::RearTopRight)), widget);
++				break;
++
++			case WID_CS_REAR_BL_DROPDOWN:
++				ShowDropDownList(this, BuildActionDropDownList(), to_underlying(cfg.GetBinding(ControllerButton::RearBottomLeft)), widget);
++				break;
++
++			case WID_CS_REAR_BR_DROPDOWN:
++				ShowDropDownList(this, BuildActionDropDownList(), to_underlying(cfg.GetBinding(ControllerButton::RearBottomRight)), widget);
++				break;
++
++			case WID_CS_RESET_DEFAULTS:
++				SndConfirmBeep();
++				ControllerManager::Get().CancelCapture();
++				cfg.ResetToDefaults();
++				ControllerManager::Get().ReleaseAllHeldStates();
++				SaveControllerToConfig();
++				this->RefreshWidgetStates();
++				break;
++
++			case WID_CS_SAVE:
++				SndConfirmBeep();
++				SaveControllerToConfig();
++				this->saved_flash = true;
++				this->SetDirty();
++				break;
++
++			default:
++				break;
++		}
++	}
++
++	void OnMouseDrag(Point pt, WidgetID widget) override
++	{
++		switch (widget) {
++			case WID_CS_CURSOR_SPEED_SLIDER:
++			case WID_CS_PAN_SPEED_SLIDER:
++			case WID_CS_DEADZONE_SLIDER:
++			case WID_CS_FRONT_SENS_SLIDER:
++			case WID_CS_REAR_SENS_SLIDER:
++				this->HandleSliderClick(pt, widget);
++				break;
++			default:
++				break;
++		}
++	}
++
++	void OnDropdownSelect(WidgetID widget, int index, int) override
++	{
++		ControllerConfig &cfg = ControllerManager::Get().GetConfig();
++		this->saved_flash = false;
++
++		switch (widget) {
++			case WID_CS_ACTION_DROPDOWN:
++				cfg.SetBinding(this->SelectedPhysicalButton(), static_cast<ControllerAction>(index));
++				ControllerManager::Get().ReleaseAllHeldStates();
++				break;
++
++			case WID_CS_LEFT_STICK_DROPDOWN:
++				cfg.left_stick_mode = static_cast<StickMode>(index);
++				break;
++
++			case WID_CS_RIGHT_STICK_DROPDOWN:
++				cfg.right_stick_mode = static_cast<StickMode>(index);
++				break;
++
++			case WID_CS_FRONT_MODE_DROPDOWN:
++				cfg.front_touch_mode = static_cast<FrontTouchMode>(index);
++				ControllerManager::Get().ReleaseAllHeldStates();
++				break;
++
++			case WID_CS_REAR_MODE_DROPDOWN:
++				cfg.rear_touch_mode = static_cast<RearTouchMode>(index);
++				ControllerManager::Get().ReleaseAllHeldStates();
++				break;
++
++			case WID_CS_REAR_TL_DROPDOWN:
++				cfg.SetBinding(ControllerButton::RearTopLeft, static_cast<ControllerAction>(index));
++				break;
++
++			case WID_CS_REAR_TR_DROPDOWN:
++				cfg.SetBinding(ControllerButton::RearTopRight, static_cast<ControllerAction>(index));
++				break;
++
++			case WID_CS_REAR_BL_DROPDOWN:
++				cfg.SetBinding(ControllerButton::RearBottomLeft, static_cast<ControllerAction>(index));
++				break;
++
++			case WID_CS_REAR_BR_DROPDOWN:
++				cfg.SetBinding(ControllerButton::RearBottomRight, static_cast<ControllerAction>(index));
++				break;
++
++			default:
++				break;
++		}
++
++		this->RefreshWidgetStates();
++	}
++};
++
++static constexpr std::initializer_list<NWidgetPart> _nested_controller_settings_widgets = {
++	NWidget(NWID_HORIZONTAL),
++		NWidget(WWT_CLOSEBOX, CTRL_BG),
++		NWidget(WWT_CAPTION, CTRL_BG), SetStringTip(STR_CONTROLS_CAPTION),
++	EndContainer(),
++
++	/* Tabs */
++	NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize),
++		NWidget(WWT_TEXTBTN, CTRL_BG, WID_CS_TAB_BUTTONS), SetStringTip(STR_CONTROLS_TAB_BUTTONS), SetFill(1, 0), SetResize(1, 0),
++		NWidget(WWT_TEXTBTN, CTRL_BG, WID_CS_TAB_STICKS), SetStringTip(STR_CONTROLS_TAB_STICKS), SetFill(1, 0), SetResize(1, 0),
++		NWidget(WWT_TEXTBTN, CTRL_BG, WID_CS_TAB_FRONT_TOUCH), SetStringTip(STR_CONTROLS_TAB_FRONT_TOUCH), SetFill(1, 0), SetResize(1, 0),
++		NWidget(WWT_TEXTBTN, CTRL_BG, WID_CS_TAB_REAR_TOUCH), SetStringTip(STR_CONTROLS_TAB_REAR_TOUCH), SetFill(1, 0), SetResize(1, 0),
++	EndContainer(),
++
++	NWidget(WWT_PANEL, CTRL_BG),
++		NWidget(NWID_SELECTION, Colours::Invalid, WID_CS_TAB_SELECTION),
++			/* Plane 0: Buttons */
++			NWidget(NWID_VERTICAL), SetPadding(WidgetDimensions::unscaled.sparse_resize), SetPIP(0, WidgetDimensions::unscaled.vsep_wide, 0),
++				NWidget(NWID_HORIZONTAL),
++					NWidget(WWT_PANEL, CTRL_BG, WID_CS_BUTTON_LIST), SetFill(1, 1), SetResize(1, 1), SetScrollbar(WID_CS_BUTTON_SCROLLBAR), EndContainer(),
++					NWidget(NWID_VSCROLLBAR, CTRL_BG, WID_CS_BUTTON_SCROLLBAR),
++				EndContainer(),
++				NWidget(WWT_FRAME, CTRL_BG), SetStringTip(STR_CONTROLS_REBIND_FRAME), SetTextStyle(CTRL_FRAME),
++					NWidget(NWID_VERTICAL), SetPIP(0, WidgetDimensions::unscaled.vsep_normal, 0),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_SELECTED_BUTTON_LABEL), SetTextStyle(TextColour::Gold), SetFill(1, 0), SetResize(1, 0),
++							NWidget(WWT_DROPDOWN, CTRL_BTN, WID_CS_ACTION_DROPDOWN), SetFill(1, 0), SetToolTip(STR_CONTROLS_ACTION_DROPDOWN_TOOLTIP),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_TEXTBTN, CTRL_BTN, WID_CS_DETECT_BUTTON), SetStringTip(STR_CONTROLS_DETECT_BUTTON, STR_CONTROLS_DETECT_BUTTON_TOOLTIP), SetFill(1, 0),
++							NWidget(WWT_PUSHTXTBTN, CTRL_BTN, WID_CS_UNBIND_BUTTON), SetStringTip(STR_CONTROLS_UNBIND_BUTTON), SetFill(1, 0),
++						EndContainer(),
++					EndContainer(),
++				EndContainer(),
++			EndContainer(),
++
++			/* Plane 1: Analog Sticks */
++			NWidget(NWID_VERTICAL), SetPadding(WidgetDimensions::unscaled.sparse_resize), SetPIP(0, WidgetDimensions::unscaled.vsep_wide, 0),
++				NWidget(WWT_FRAME, CTRL_BG), SetStringTip(STR_CONTROLS_STICKS_FRAME), SetTextStyle(CTRL_FRAME),
++					NWidget(NWID_VERTICAL), SetPIP(0, WidgetDimensions::unscaled.vsep_normal, 0),
++						NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize), SetPIP(0, WidgetDimensions::unscaled.hsep_normal, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_LEFT_STICK), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++							NWidget(WWT_DROPDOWN, CTRL_BTN, WID_CS_LEFT_STICK_DROPDOWN), SetFill(1, 0),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize), SetPIP(0, WidgetDimensions::unscaled.hsep_normal, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_RIGHT_STICK), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++							NWidget(WWT_DROPDOWN, CTRL_BTN, WID_CS_RIGHT_STICK_DROPDOWN), SetFill(1, 0),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_CURSOR_SPEED), SetTextStyle(CTRL_LABEL),
++							NWidget(WWT_EMPTY, Colours::Invalid, WID_CS_CURSOR_SPEED_SLIDER), SetMinimalSize(180, 16), SetFill(1, 0), SetResize(1, 0),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_CURSOR_SPEED_VALUE), SetMinimalSize(40, 0), SetAlignment(AlignmentH::End), SetTextStyle(TextColour::White),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_PAN_SPEED), SetTextStyle(CTRL_LABEL),
++							NWidget(WWT_EMPTY, Colours::Invalid, WID_CS_PAN_SPEED_SLIDER), SetMinimalSize(180, 16), SetFill(1, 0), SetResize(1, 0),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_PAN_SPEED_VALUE), SetMinimalSize(40, 0), SetAlignment(AlignmentH::End), SetTextStyle(TextColour::White),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_DEADZONE), SetTextStyle(CTRL_LABEL),
++							NWidget(WWT_EMPTY, Colours::Invalid, WID_CS_DEADZONE_SLIDER), SetMinimalSize(180, 16), SetFill(1, 0), SetResize(1, 0),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_DEADZONE_VALUE), SetMinimalSize(40, 0), SetAlignment(AlignmentH::End), SetTextStyle(TextColour::White),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_BOOLBTN, CTRL_BG, WID_CS_INVERT_LEFT_Y), SetAlternateColourTip(CTRL_BTN, STR_NULL),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_INVERT_LEFT_Y_TEXT), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_BOOLBTN, CTRL_BG, WID_CS_INVERT_RIGHT_Y), SetAlternateColourTip(CTRL_BTN, STR_NULL),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_INVERT_RIGHT_Y_TEXT), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++						EndContainer(),
++					EndContainer(),
++				EndContainer(),
++				NWidget(NWID_SPACER), SetFill(1, 1), SetResize(1, 1),
++			EndContainer(),
++
++			/* Plane 2: Front Touchscreen */
++			NWidget(NWID_VERTICAL), SetPadding(WidgetDimensions::unscaled.sparse_resize), SetPIP(0, WidgetDimensions::unscaled.vsep_wide, 0),
++				NWidget(WWT_FRAME, CTRL_BG), SetStringTip(STR_CONTROLS_FRONT_TOUCH_FRAME), SetTextStyle(CTRL_FRAME),
++					NWidget(NWID_VERTICAL), SetPIP(0, WidgetDimensions::unscaled.vsep_normal, 0),
++						NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize), SetPIP(0, WidgetDimensions::unscaled.hsep_normal, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_TOUCH_MODE), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++							NWidget(WWT_DROPDOWN, CTRL_BTN, WID_CS_FRONT_MODE_DROPDOWN), SetFill(1, 0),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_TOUCH_SENSITIVITY), SetTextStyle(CTRL_LABEL),
++							NWidget(WWT_EMPTY, Colours::Invalid, WID_CS_FRONT_SENS_SLIDER), SetMinimalSize(180, 16), SetFill(1, 0), SetResize(1, 0),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_FRONT_SENS_VALUE), SetMinimalSize(44, 0), SetAlignment(AlignmentH::End), SetTextStyle(TextColour::White),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_BOOLBTN, CTRL_BG, WID_CS_FRONT_TAP_CLICK), SetAlternateColourTip(CTRL_BTN, STR_NULL),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_FRONT_TAP_CLICK_TEXT), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_BOOLBTN, CTRL_BG, WID_CS_FRONT_TWO_FINGER), SetAlternateColourTip(CTRL_BTN, STR_NULL),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_FRONT_TWO_FINGER_TEXT), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_BOOLBTN, CTRL_BG, WID_CS_FRONT_PINCH_ZOOM), SetAlternateColourTip(CTRL_BTN, STR_NULL),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_FRONT_PINCH_ZOOM_TEXT), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++						EndContainer(),
++						NWidget(WWT_EMPTY, Colours::Invalid, WID_CS_FRONT_GESTURE_HELP), SetFill(1, 0), SetResize(1, 0),
++					EndContainer(),
++				EndContainer(),
++				NWidget(NWID_SPACER), SetFill(1, 1), SetResize(1, 1),
++			EndContainer(),
++
++			/* Plane 3: Rear Touchpad (PS Vita back touchscreen - unbound by default) */
++			NWidget(NWID_VERTICAL), SetPadding(WidgetDimensions::unscaled.sparse_resize), SetPIP(0, WidgetDimensions::unscaled.vsep_wide, 0),
++				NWidget(WWT_FRAME, CTRL_BG), SetStringTip(STR_CONTROLS_REAR_TOUCH_FRAME), SetTextStyle(CTRL_FRAME),
++					NWidget(NWID_VERTICAL), SetPIP(0, WidgetDimensions::unscaled.vsep_normal, 0),
++						NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize), SetPIP(0, WidgetDimensions::unscaled.hsep_normal, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_REAR_TOUCH_MODE), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++							NWidget(WWT_DROPDOWN, CTRL_BTN, WID_CS_REAR_MODE_DROPDOWN), SetFill(1, 0),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_TOUCH_SENSITIVITY), SetTextStyle(CTRL_LABEL),
++							NWidget(WWT_EMPTY, Colours::Invalid, WID_CS_REAR_SENS_SLIDER), SetMinimalSize(180, 16), SetFill(1, 0), SetResize(1, 0),
++							NWidget(WWT_TEXT, Colours::Invalid, WID_CS_REAR_SENS_VALUE), SetMinimalSize(44, 0), SetAlignment(AlignmentH::End), SetTextStyle(TextColour::White),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize), SetPIP(0, WidgetDimensions::unscaled.hsep_normal, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_REAR_TOP_LEFT), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++							NWidget(WWT_DROPDOWN, CTRL_BTN, WID_CS_REAR_TL_DROPDOWN), SetFill(1, 0),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize), SetPIP(0, WidgetDimensions::unscaled.hsep_normal, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_REAR_TOP_RIGHT), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++							NWidget(WWT_DROPDOWN, CTRL_BTN, WID_CS_REAR_TR_DROPDOWN), SetFill(1, 0),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize), SetPIP(0, WidgetDimensions::unscaled.hsep_normal, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_REAR_BOTTOM_LEFT), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++							NWidget(WWT_DROPDOWN, CTRL_BTN, WID_CS_REAR_BL_DROPDOWN), SetFill(1, 0),
++						EndContainer(),
++						NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize), SetPIP(0, WidgetDimensions::unscaled.hsep_normal, 0),
++							NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_CONTROLS_REAR_BOTTOM_RIGHT), SetTextStyle(CTRL_LABEL), SetFill(1, 0),
++							NWidget(WWT_DROPDOWN, CTRL_BTN, WID_CS_REAR_BR_DROPDOWN), SetFill(1, 0),
++						EndContainer(),
++						NWidget(WWT_TEXTBTN, CTRL_BTN, WID_CS_REAR_DETECT_BUTTON), SetStringTip(STR_CONTROLS_REAR_DETECT, STR_CONTROLS_REAR_DETECT_TOOLTIP), SetFill(1, 0),
++						NWidget(WWT_EMPTY, Colours::Invalid, WID_CS_REAR_HELP), SetFill(1, 0), SetResize(1, 0),
++					EndContainer(),
++				EndContainer(),
++				NWidget(NWID_SPACER), SetFill(1, 1), SetResize(1, 1),
++			EndContainer(),
++		EndContainer(),
++
++		/* Shared footer bar */
++		NWidget(NWID_HORIZONTAL), SetPadding(WidgetDimensions::unscaled.sparse_resize), SetPIP(0, WidgetDimensions::unscaled.hsep_wide, 0),
++			NWidget(WWT_TEXT, Colours::Invalid, WID_CS_STATUS_TEXT), SetTextStyle(TextColour::Yellow), SetFill(1, 0), SetResize(1, 0),
++			NWidget(WWT_PUSHTXTBTN, CTRL_BTN, WID_CS_RESET_DEFAULTS), SetStringTip(STR_CONTROLS_RESET_DEFAULTS),
++			NWidget(WWT_PUSHTXTBTN, CTRL_BTN, WID_CS_SAVE), SetStringTip(STR_CONTROLS_SAVE),
++		EndContainer(),
++	EndContainer(),
++};
++
++static WindowDesc _controller_settings_desc(
++	WindowPosition::Center, {}, 0, 0,
++	WindowClass::ControllerSettings, WindowClass::None,
++	{},
++	_nested_controller_settings_widgets
++);
++
++/** Open (or bring to front) the in-game Controller & Touch Controls remapping window. */
++void ShowControllerSettingsWindow()
++{
++	CloseWindowById(WindowClass::ControllerSettings, 0);
++	new ControllerSettingsWindow(_controller_settings_desc);
++}
+diff --git a/src/core/random_func.cpp b/src/core/random_func.cpp
+index 35d53b5..eef8cd5 100644
+--- a/src/core/random_func.cpp
++++ b/src/core/random_func.cpp
+@@ -28,6 +28,8 @@
+ #	include <sys/random.h>
+ #elif defined(__EMSCRIPTEN__)
+ #	include <emscripten.h>
++#elif defined(__vita__)
++#	include <psp2/kernel/rng.h>
+ #endif
+ 
+ #include "../safeguards.h"
+@@ -115,6 +117,8 @@ void RandomBytesWithFallback(std::span<uint8_t> buf)
+ 		return 1;
+ 	}, buf.data(), buf.size());
+ 	if (res > 0) return;
++#elif defined(__vita__)
++	if (sceKernelGetRandomNumber(buf.data(), static_cast<SceSize>(buf.size())) >= 0) return;
+ #else
+ #	warning "No cryptographically-strong random generator available; using a fallback instead"
+ #endif
+diff --git a/src/dedicated.cpp b/src/dedicated.cpp
+index 89a5193..24ffce1 100644
+--- a/src/dedicated.cpp
++++ b/src/dedicated.cpp
+@@ -22,6 +22,9 @@ std::optional<FileHandle> _log_fd; ///< File to reroute output of a forked OpenT
+ 
+ void DedicatedFork()
+ {
++#ifdef __vita__
++	Debug(Facility::Net, Severity::Warning, "Forking dedicated server is not supported on PS Vita.");
++#else
+ 	/* Fork the program */
+ 	pid_t pid = fork();
+ 	switch (pid) {
+@@ -54,5 +57,6 @@ void DedicatedFork()
+ 			Debug(Facility::Net, Severity::Critical, "  - Forked to background with pid {}", pid);
+ 			exit(0);
+ 	}
++#endif
+ }
+ #endif
+diff --git a/src/fileio.cpp b/src/fileio.cpp
+index 701626f..5482274 100644
+--- a/src/fileio.cpp
++++ b/src/fileio.cpp
+@@ -19,6 +19,8 @@
+ #elif defined(__HAIKU__)
+ #include <Path.h>
+ #include <storage/FindDirectory.h>
++#elif defined(__vita__)
++#include <unistd.h>
+ #else
+ #include <unistd.h>
+ #include <pwd.h>
+@@ -744,6 +746,8 @@ static std::string GetHomeDir()
+ 	BPath path;
+ 	find_directory(B_USER_SETTINGS_DIRECTORY, &path);
+ 	return std::string(path.Path());
++#elif defined(__vita__)
++	return "ux0:data";
+ #else
+ 	auto home_env = GetEnv("HOME"); // Stack var, shouldn't be freed
+ 	if (home_env.has_value()) return std::string(*home_env);
+@@ -816,6 +820,20 @@ void DetermineBasePaths(std::string_view exe)
+ 	_searchpaths[Searchpath::SharedDir].clear();
+ #endif
+ 
++#if defined(__vita__)
++	/* On PlayStation Vita, bundled assets live in app0: and writable data in ux0:data/OpenTTD/. */
++	_searchpaths[Searchpath::PersonalDir] = "ux0:data/OpenTTD/";
++	_searchpaths[Searchpath::AutodownloadPersonalDir] = "ux0:data/OpenTTD/content_download/";
++	_searchpaths[Searchpath::SharedDir] = "app0:/";
++	_searchpaths[Searchpath::WorkingDir] = "ux0:data/OpenTTD/";
++	_searchpaths[Searchpath::BinaryDir] = "app0:/";
++	_searchpaths[Searchpath::InstallationDir] = "app0:/";
++	_searchpaths[Searchpath::ApplicationBundleDir].clear();
++	_searchpaths[Searchpath::TransportTycoonDeluxeDir].clear();
++	_do_scan_working_directory = false;
++	return;
++#endif
++
+ 	char cwd[MAX_PATH];
+ 	if (getcwd(cwd, MAX_PATH) == nullptr) *cwd = '\0';
+ 
+@@ -998,6 +1016,8 @@ void DeterminePaths(std::string_view exe, bool only_local_path)
+ 	_secrets_file = config_dir + "secrets.cfg";
+ 	extern std::string _favs_file;
+ 	_favs_file = config_dir + "favs.cfg";
++	extern std::string _controller_file;
++	_controller_file = config_dir + "controller.cfg";
+ 
+ #ifdef USE_XDG
+ 	if (config_dir == config_home) {
+diff --git a/src/gfx_type.h b/src/gfx_type.h
+index a1dafbb..3c840da 100644
+--- a/src/gfx_type.h
++++ b/src/gfx_type.h
+@@ -236,11 +236,11 @@ union ColourBGRA {
+ 	bool operator==(const ColourBGRA &other) const { return this->data == other.data; };
+ };
+ 
+-#if defined(__EMSCRIPTEN__)
++#if defined(__EMSCRIPTEN__) || defined(__vita__)
+ using Colour = ColourRGBA;
+ #else
+ using Colour = std::conditional_t<std::endian::native == std::endian::little, ColourBGRA, ColourARGB>;
+-#endif /* defined(__EMSCRIPTEN__) */
++#endif /* defined(__EMSCRIPTEN__) || defined(__vita__) */
+ 
+ static_assert(sizeof(Colour) == sizeof(uint32_t));
+ 
+diff --git a/src/intro_gui.cpp b/src/intro_gui.cpp
+index 25ffab7..9341575 100644
+--- a/src/intro_gui.cpp
++++ b/src/intro_gui.cpp
+@@ -10,6 +10,7 @@
+ #include "stdafx.h"
+ #include "error.h"
+ #include "gui.h"
++#include "controller.h"
+ #include "window_gui.h"
+ #include "window_func.h"
+ #include "textbuf_gui.h"
+@@ -312,6 +313,7 @@ struct SelectGameWindow : public Window {
+ 				break;
+ 
+ 			case WID_SGI_OPTIONS:         ShowGameOptions(); break;
++			case WID_SGI_CONTROLS:        ShowControllerSettingsWindow(); break;
+ 			case WID_SGI_HIGHSCORE:       ShowHighscoreTable(); break;
+ 			case WID_SGI_HELP:            ShowHelpWindow(); break;
+ 			case WID_SGI_CONTENT_DOWNLOAD:
+@@ -360,6 +362,7 @@ static constexpr std::initializer_list<NWidgetPart> _nested_select_game_widgets
+ 			/* Other */
+ 			NWidget(NWID_VERTICAL), SetPIP(0, WidgetDimensions::unscaled.vsep_normal, 0),
+ 				NWidget(WWT_PUSHIMGTEXTBTN, Colours::Orange, WID_SGI_OPTIONS), SetToolbarMinimalSize(1), SetSpriteStringTip(SPR_IMG_SETTINGS, STR_INTRO_GAME_OPTIONS, STR_INTRO_TOOLTIP_GAME_OPTIONS), SetAlignment({AlignmentH::Start, AlignmentV::Middle}), SetFill(1, 0),
++				NWidget(WWT_PUSHIMGTEXTBTN, Colours::Orange, WID_SGI_CONTROLS), SetToolbarMinimalSize(1), SetSpriteStringTip(SPR_IMG_SETTINGS, STR_INTRO_CONTROLS, STR_INTRO_TOOLTIP_CONTROLS), SetAlignment({AlignmentH::Start, AlignmentV::Middle}), SetFill(1, 0),
+ 				NWidget(WWT_PUSHIMGTEXTBTN, Colours::Orange, WID_SGI_CONTENT_DOWNLOAD), SetToolbarMinimalSize(1), SetSpriteStringTip(SPR_IMG_SHOW_VEHICLES, STR_INTRO_ONLINE_CONTENT, STR_INTRO_TOOLTIP_ONLINE_CONTENT), SetAlignment({AlignmentH::Start, AlignmentV::Middle}), SetFill(1, 0),
+ 				NWidget(WWT_PUSHIMGTEXTBTN, Colours::Orange, WID_SGI_EDIT_SCENARIO), SetToolbarMinimalSize(1), SetSpriteStringTip(SPR_IMG_SMALLMAP, STR_INTRO_SCENARIO_EDITOR, STR_INTRO_TOOLTIP_SCENARIO_EDITOR), SetAlignment({AlignmentH::Start, AlignmentV::Middle}), SetFill(1, 0),
+ 				NWidget(WWT_PUSHIMGTEXTBTN, Colours::Orange, WID_SGI_HELP), SetToolbarMinimalSize(1), SetSpriteStringTip(SPR_IMG_QUERY, STR_INTRO_HELP, STR_INTRO_TOOLTIP_HELP), SetAlignment({AlignmentH::Start, AlignmentV::Middle}), SetFill(1, 0),
+diff --git a/src/lang/english.txt b/src/lang/english.txt
+index 6d11e39..61aeb83 100644
+--- a/src/lang/english.txt
++++ b/src/lang/english.txt
+@@ -6093,3 +6093,53 @@ STR_BADGE_CONFIG_FILTERS                                        :{WHITE}Badge Fi
+ STR_BADGE_CONFIG_PREVIEW                                        :Preview Image
+ STR_BADGE_CONFIG_NAME                                           :Name
+ STR_BADGE_FILTER_ANY_LABEL                                      :Any {STRING}
++
++# Controller and touchscreen remapping UI
++STR_INTRO_CONTROLS                                              :{BLACK}Controls
++STR_INTRO_TOOLTIP_CONTROLS                                      :{BLACK}Configure gamepad buttons, analog sticks, and front/rear touchscreen bindings
++STR_SETTINGS_MENU_CONTROLS                                      :Controls...
++STR_CONTROLS_CAPTION                                            :{WHITE}Controller & Touch Controls
++STR_CONTROLS_TAB_BUTTONS                                        :{BLACK}Buttons
++STR_CONTROLS_TAB_STICKS                                         :{BLACK}Sticks
++STR_CONTROLS_TAB_FRONT_TOUCH                                    :{BLACK}Front Touch
++STR_CONTROLS_TAB_REAR_TOUCH                                     :{BLACK}Rear Touch
++STR_CONTROLS_REBIND_FRAME                                       :Remap Selected Button
++STR_CONTROLS_ACTION_DROPDOWN_TOOLTIP                            :{BLACK}Choose which game action this button triggers
++STR_CONTROLS_DETECT_BUTTON                                      :{BLACK}Press Button to Select...
++STR_CONTROLS_DETECT_BUTTON_TOOLTIP                              :{BLACK}Press any physical button or rear touchpad zone to select it immediately
++STR_CONTROLS_UNBIND_BUTTON                                      :{BLACK}Unbind
++STR_CONTROLS_STICKS_FRAME                                       :Analog Sticks & Sensitivity
++STR_CONTROLS_LEFT_STICK                                         :Left Analog Stick:
++STR_CONTROLS_RIGHT_STICK                                        :Right Analog Stick:
++STR_CONTROLS_CURSOR_SPEED                                       :Cursor Speed:
++STR_CONTROLS_PAN_SPEED                                          :Map Pan Speed:
++STR_CONTROLS_DEADZONE                                           :Stick Deadzone:
++STR_CONTROLS_INVERT_LEFT_Y                                      :Invert Left Stick Y
++STR_CONTROLS_INVERT_RIGHT_Y                                     :Invert Right Stick Y
++STR_CONTROLS_FRONT_TOUCH_FRAME                                  :Front Touchscreen
++STR_CONTROLS_TOUCH_MODE                                         :Touch Mode:
++STR_CONTROLS_TOUCH_SENSITIVITY                                  :Sensitivity:
++STR_CONTROLS_FRONT_TAP_CLICK                                    :Tap to Left Click
++STR_CONTROLS_FRONT_TWO_FINGER_RCLICK                            :Two-Finger Tap Right Click
++STR_CONTROLS_FRONT_PINCH_ZOOM                                   :Two-Finger Pinch to Zoom
++STR_CONTROLS_FRONT_HELP_TOUCHPAD                                :Slide 1 finger to move cursor, tap for left click, double-tap & drag or 2-finger drag to build, 2-finger tap for right click, pinch to zoom.
++STR_CONTROLS_FRONT_HELP_DIRECT                                  :Tap or drag directly on screen to click and build. Use 2 fingers to pan the map or tap with 2 fingers to right click.
++STR_CONTROLS_FRONT_HELP_DISABLED                                :Front touchscreen input is disabled. Use physical buttons and sticks to play.
++STR_CONTROLS_REAR_TOUCH_FRAME                                   :Rear Touchpad (Back Touchscreen)
++STR_CONTROLS_REAR_TOUCH_MODE                                    :Rear Touch Mode:
++STR_CONTROLS_REAR_TOP_LEFT                                      :Top-Left (L2):
++STR_CONTROLS_REAR_TOP_RIGHT                                     :Top-Right (R2):
++STR_CONTROLS_REAR_BOTTOM_LEFT                                   :Bottom-Left (L3):
++STR_CONTROLS_REAR_BOTTOM_RIGHT                                  :Bottom-Right (R3):
++STR_CONTROLS_REAR_DETECT                                        :{BLACK}Touch Rear Panel to Test Zone...
++STR_CONTROLS_REAR_DETECT_TOOLTIP                                :{BLACK}Touch any corner of the back touchscreen to identify its zone
++STR_CONTROLS_REAR_HELP_DISABLED                                 :Rear touchpad is disabled (unbound) by default so resting fingers cause no accidental input. Change mode above to enable it.
++STR_CONTROLS_REAR_HELP_ZONES                                    :Back panel is divided into 4 quadrants (Top-Left, Top-Right, Bottom-Left, Bottom-Right). Assign any action above or leave Unbound.
++STR_CONTROLS_REAR_HELP_TOUCHPAD                                 :Slide a finger on the back touchpad to move the cursor and tap to left click.
++STR_CONTROLS_REAR_HELP_PAN                                      :Slide a finger on the back touchpad to smoothly pan the map viewport.
++STR_CONTROLS_STATUS_READY                                       :Select an input above to remap its action.
++STR_CONTROLS_STATUS_LISTENING                                   :Listening... press any button or touch a rear zone now!
++STR_CONTROLS_STATUS_SAVED                                       :Control bindings saved to controller.cfg.
++STR_CONTROLS_STATUS_LAST_INPUT                                  :Last detected input: {RAW_STRING}
++STR_CONTROLS_RESET_DEFAULTS                                     :{BLACK}Reset Defaults
++STR_CONTROLS_SAVE                                               :{BLACK}Save
+diff --git a/src/music/CMakeLists.txt b/src/music/CMakeLists.txt
+index cf60e78..2ee65ea 100644
+--- a/src/music/CMakeLists.txt
++++ b/src/music/CMakeLists.txt
+@@ -28,7 +28,7 @@ if(NOT OPTION_DEDICATED)
+     add_files(
+         extmidi.cpp
+         extmidi.h
+-        CONDITION UNIX
++        CONDITION UNIX AND NOT VITA
+     )
+ 
+     add_files(
+diff --git a/src/network/core/host.cpp b/src/network/core/host.cpp
+index 3a5a2ed..e14540d 100644
+--- a/src/network/core/host.cpp
++++ b/src/network/core/host.cpp
+@@ -58,6 +58,11 @@ static void NetworkFindBroadcastIPsInternal(NetworkAddressList *broadcast) // Wi
+ 	closesocket(sock);
+ }
+ 
++#elif defined(__vita__)
++static void NetworkFindBroadcastIPsInternal(NetworkAddressList *)
++{
++	/* PlayStation Vita does not provide POSIX getifaddrs(). */
++}
+ #else /* not WIN32 */
+ static void NetworkFindBroadcastIPsInternal(NetworkAddressList *broadcast)
+ {
+diff --git a/src/network/core/os_abstraction.cpp b/src/network/core/os_abstraction.cpp
+index e31b7b4..d49379a 100644
+--- a/src/network/core/os_abstraction.cpp
++++ b/src/network/core/os_abstraction.cpp
+@@ -135,8 +135,11 @@ bool SetNonBlocking([[maybe_unused]] SOCKET d)
+ #if defined(_WIN32)
+ 	u_long nonblocking = 1;
+ 	return ioctlsocket(d, FIONBIO, &nonblocking) == 0;
+-#elif defined __EMSCRIPTEN__
++#elif defined(__EMSCRIPTEN__)
+ 	return true;
++#elif defined(__vita__)
++	int nonblocking = 1;
++	return setsockopt(d, SOL_SOCKET, SO_NONBLOCK, &nonblocking, sizeof(nonblocking)) == 0;
+ #else
+ 	int nonblocking = 1;
+ 	return ioctl(d, FIONBIO, &nonblocking) == 0;
+diff --git a/src/network/core/os_abstraction.h b/src/network/core/os_abstraction.h
+index 9c95053..7bdd0f3 100644
+--- a/src/network/core/os_abstraction.h
++++ b/src/network/core/os_abstraction.h
+@@ -67,13 +67,17 @@ typedef unsigned long in_addr_t;
+ 
+ /* Includes needed for UNIX-like systems */
+ #	include <unistd.h>
+-#	include <sys/ioctl.h>
++#	ifndef __vita__
++#		include <sys/ioctl.h>
++#	endif
+ #	include <sys/socket.h>
+ #	include <netinet/in.h>
+ #	include <netinet/tcp.h>
+ #	include <arpa/inet.h>
+-#	include <net/if.h>
+-#	include <ifaddrs.h>
++#	ifndef __vita__
++#		include <net/if.h>
++#		include <ifaddrs.h>
++#	endif
+ #	if !defined(INADDR_NONE)
+ #		define INADDR_NONE 0xffffffff
+ #	endif
+diff --git a/src/openttd.cpp b/src/openttd.cpp
+index f392064..03ca0e6 100644
+--- a/src/openttd.cpp
++++ b/src/openttd.cpp
+@@ -55,6 +55,7 @@
+ #include "rail_gui.h"
+ #include "core/backup_type.hpp"
+ #include "hotkeys.h"
++#include "controller.h"
+ #include "newgrf.h"
+ #include "misc/getoptdata.h"
+ #include "game/game.hpp"
+@@ -397,6 +398,7 @@ struct AfterNewGRFScan : NewGRFScanCallback {
+ 		AI::Uninitialize(true);
+ 		LoadFromHighScore();
+ 		LoadHotkeysFromConfig();
++		LoadControllerFromConfig();
+ 		WindowDesc::LoadFromConfig();
+ 
+ 		/* We have loaded the config, so we may possibly save it. */
+@@ -443,6 +445,7 @@ void PostMainLoop()
+ 	if (_save_config) {
+ 		SaveToConfig();
+ 		SaveHotkeysToConfig();
++		SaveControllerToConfig();
+ 		WindowDesc::SaveToConfig();
+ 		SaveToHighScore();
+ 	}
+diff --git a/src/os/unix/crashlog_unix.cpp b/src/os/unix/crashlog_unix.cpp
+index 78e07eb..b7fc9a0 100644
+--- a/src/os/unix/crashlog_unix.cpp
++++ b/src/os/unix/crashlog_unix.cpp
+@@ -30,6 +30,16 @@
+ 
+ #include "../../safeguards.h"
+ 
++#ifdef __vita__
++/* PS Vita does not expose POSIX sigaction/strsignal crash handlers. */
++/* static */ void CrashLog::InitialiseCrashLog()
++{
++}
++
++/* static */ void CrashLog::InitThread()
++{
++}
++#else
+ /** The signals we want our crash handler to handle. */
+ static constexpr int _signals_to_handle[] = { SIGSEGV, SIGABRT, SIGFPE, SIGBUS, SIGILL, SIGQUIT };
+ 
+@@ -214,3 +224,4 @@ static void CDECL HandleCrash(int signum)
+ /* static */ void CrashLog::InitThread()
+ {
+ }
++#endif /* __vita__ */
+diff --git a/src/os/unix/library_loader_unix.cpp b/src/os/unix/library_loader_unix.cpp
+index 2033af4..bfe821c 100644
+--- a/src/os/unix/library_loader_unix.cpp
++++ b/src/os/unix/library_loader_unix.cpp
+@@ -9,14 +9,16 @@
+ 
+ #include "../../stdafx.h"
+ 
++#if !defined(__EMSCRIPTEN__) && !defined(__vita__)
+ #include <dlfcn.h>
++#endif
+ 
+ #include "../../library_loader.h"
+ 
+ #include "../../safeguards.h"
+ 
+-/* Emscripten cannot dynamically load other files. */
+-#if defined(__EMSCRIPTEN__)
++/* Emscripten and PS Vita cannot dynamically load shared libraries. */
++#if defined(__EMSCRIPTEN__) || defined(__vita__)
+ 
+ void *LibraryLoader::OpenLibrary(const std::string &)
+ {
+diff --git a/src/os/unix/survey_unix.cpp b/src/os/unix/survey_unix.cpp
+index eac85c7..3d910b1 100644
+--- a/src/os/unix/survey_unix.cpp
++++ b/src/os/unix/survey_unix.cpp
+@@ -18,6 +18,15 @@
+ 
+ void SurveyOS(nlohmann::json &json)
+ {
++#ifdef __vita__
++	json["os"] = "PlayStation Vita";
++	json["release"] = "VitaOS";
++	json["machine"] = "armv7-a";
++	json["version"] = "PCH-1000";
++	json["memory"] = SurveyMemoryToText(220ULL * 1024 * 1024);
++	json["hardware_concurrency"] = 3;
++	return;
++#else
+ 	struct utsname name;
+ 	if (uname(&name) < 0) {
+ 		json["os"] = "Unix";
+@@ -33,4 +42,5 @@ void SurveyOS(nlohmann::json &json)
+ 	long page_size = sysconf(_SC_PAGE_SIZE);
+ 	json["memory"] = SurveyMemoryToText(pages * page_size);
+ 	json["hardware_concurrency"] = std::thread::hardware_concurrency();
++#endif
+ }
+diff --git a/src/os/unix/unix.cpp b/src/os/unix/unix.cpp
+index 044a9b8..ef948d9 100644
+--- a/src/os/unix/unix.cpp
++++ b/src/os/unix/unix.cpp
+@@ -13,6 +13,10 @@
+ #include "../../string_func.h"
+ #include "../../fios.h"
+ #include "../../thread.h"
++#ifdef __vita__
++#include "../../strings_func.h"
++#include "../../table/strings.h"
++#endif
+ 
+ #include <dirent.h>
+ #include <unistd.h>
+@@ -35,6 +39,9 @@
+ 
+ #ifdef __APPLE__
+ #	include <sys/mount.h>
++#elif defined(__vita__)
++#	include <psp2/io/devctl.h>
++#	include <psp2/io/stat.h>
+ #elif (defined(_POSIX_VERSION) && _POSIX_VERSION >= 200112L) || defined(__GLIBC__)
+ #	define HAS_STATVFS
+ #endif
+@@ -59,11 +66,31 @@
+ 
+ bool FiosIsRoot(const std::string &path)
+ {
++#ifdef __vita__
++	return path == PATHSEP || path == "ux0:/" || path == "ux0:" || path == "uma0:/" || path == "uma0:" || path == "app0:/" || path == "app0:";
++#else
+ 	return path == PATHSEP;
++#endif
+ }
+ 
+-void FiosGetDrives(FileList &)
++void FiosGetDrives(FileList &file_list)
+ {
++#ifdef __vita__
++	auto add_drive = [&](const char *drive) {
++		SceIoStat st{};
++		if (sceIoGetstat(drive, &st) >= 0) {
++			FiosItem &fios = file_list.emplace_back();
++			fios.type = FIOS_TYPE_DRIVE;
++			fios.mtime = 0;
++			fios.name = drive;
++			fios.title = GetEncodedString(STR_JUST_RAW_STRING, fios.name);
++		}
++	};
++	add_drive("ux0:/");
++	add_drive("uma0:/");
++#else
++	(void)file_list;
++#endif
+ 	return;
+ }
+ 
+@@ -73,6 +100,14 @@ std::optional<uint64_t> FiosGetDiskFreeSpace(const std::string &path)
+ 	struct statfs s;
+ 
+ 	if (statfs(path.c_str(), &s) == 0) return static_cast<uint64_t>(s.f_bsize) * s.f_bavail;
++#elif defined(__vita__)
++	std::string dev = "ux0:";
++	auto colon = path.find(':');
++	if (colon != std::string::npos) dev = path.substr(0, colon + 1);
++	SceIoDevInfo info{};
++	if (sceIoDevctl(dev.c_str(), 0x3001, nullptr, 0, &info, sizeof(info)) >= 0) {
++		return info.free_size;
++	}
+ #elif defined(HAS_STATVFS)
+ 	struct statvfs s;
+ 
+@@ -226,6 +261,11 @@ void OSOpenBrowser(const std::string &url)
+ 	/* Implementation in pre.js */
+ 	EM_ASM({ if (window["openttd_open_url"]) window.openttd_open_url($0, $1) }, url.data(), url.size());
+ }
++#elif defined(__vita__)
++void OSOpenBrowser(const std::string &url)
++{
++	Debug(Facility::Misc, Severity::Warning, "Opening browser URL on PS Vita is not supported: {}", url);
++}
+ #elif !defined( __APPLE__)
+ void OSOpenBrowser(const std::string &url)
+ {
+@@ -251,3 +291,23 @@ void SetCurrentThreadName([[maybe_unused]] const std::string &thread_name)
+ 	MacOSSetThreadName(thread_name);
+ #endif /* defined(__APPLE__) */
+ }
++
++#ifdef __vita__
++/* VitaSDK newlib headers declare these POSIX functions when _POSIX_VISIBLE is enabled,
++ * but libc.a does not ship implementations for them. */
++extern "C" {
++void flockfile(FILE *)
++{
++}
++
++void funlockfile(FILE *)
++{
++}
++
++int dup2(int, int)
++{
++	errno = ENOSYS;
++	return -1;
++}
++}
++#endif /* __vita__ */
+diff --git a/src/os/unix/unix_main.cpp b/src/os/unix/unix_main.cpp
+index 93b57fa..d740bec 100644
+--- a/src/os/unix/unix_main.cpp
++++ b/src/os/unix/unix_main.cpp
+@@ -16,22 +16,81 @@
+ #include <time.h>
+ #include <signal.h>
+ 
++#ifdef __vita__
++#include <psp2/io/stat.h>
++#include <psp2/kernel/processmgr.h>
++#include <psp2/net/net.h>
++#include <psp2/net/netctl.h>
++#include <psp2/power.h>
++#include <psp2/sysmodule.h>
++#include <vector>
++
++/* Reserve 220 MiB newlib heap and 4 MiB main-thread stack for OpenTTD on PS Vita. */
++unsigned int _newlib_heap_size_user = 220 * 1024 * 1024;
++unsigned int sceUserMainThreadStackSize = 4 * 1024 * 1024;
++#endif
++
+ #include "../../safeguards.h"
+ 
+ int CDECL main(int argc, char *argv[])
+ {
++#ifdef __vita__
++	/* Boost Vita clocks to maximum safe frequencies for smooth simulation and 960x544 rendering. */
++	scePowerSetArmClockFrequency(444);
++	scePowerSetBusClockFrequency(222);
++	scePowerSetGpuClockFrequency(222);
++	scePowerSetGpuXbarClockFrequency(166);
++
++	/* Ensure personal data directories exist on memory card. */
++	sceIoMkdir("ux0:data", 0777);
++	sceIoMkdir("ux0:data/OpenTTD", 0777);
++
++	/* Initialize networking modules so online content (BaNaNaS) and multiplayer sockets work. */
++	bool net_loaded = (sceSysmoduleLoadModule(SCE_SYSMODULE_NET) == 0);
++	std::vector<uint8_t> net_mem;
++	bool net_inited = false;
++	bool netctl_inited = false;
++	if (net_loaded) {
++		if (static_cast<unsigned int>(sceNetShowNetstat()) == static_cast<unsigned int>(SCE_NET_ERROR_ENOTINIT)) {
++			net_mem.resize(256 * 1024);
++			SceNetInitParam initparam{};
++			initparam.memory = net_mem.data();
++			initparam.size = static_cast<int>(net_mem.size());
++			initparam.flags = 0;
++			net_inited = (sceNetInit(&initparam) >= 0);
++		}
++		netctl_inited = (sceNetCtlInit() >= 0);
++	}
++#endif
++
+ 	/* Make sure our arguments contain only valid UTF-8 characters. */
+ 	std::vector<std::string_view> params;
+ 	for (int i = 0; i < argc; ++i) {
++		if (argv[i] == nullptr) continue;
+ 		StrMakeValidInPlace(argv[i]);
+ 		params.emplace_back(argv[i]);
+ 	}
++#ifdef __vita__
++	if (params.empty()) {
++		params.emplace_back("app0:/eboot.bin");
++	}
++#endif
+ 
+ 	CrashLog::InitialiseCrashLog();
+ 
+ 	SetRandomSeed(time(nullptr));
+ 
++#if defined(SIGPIPE) && !defined(__vita__)
+ 	signal(SIGPIPE, SIG_IGN);
++#endif
++
++	int ret = openttd_main(params);
+ 
+-	return openttd_main(params);
++#ifdef __vita__
++	if (netctl_inited) sceNetCtlTerm();
++	if (net_inited) sceNetTerm();
++	if (net_loaded) sceSysmoduleUnloadModule(SCE_SYSMODULE_NET);
++	sceKernelExitProcess(ret);
++#endif
++	return ret;
+ }
+diff --git a/src/screenshot_png.cpp b/src/screenshot_png.cpp
+index 2d18d96..2ec11cc 100644
+--- a/src/screenshot_png.cpp
++++ b/src/screenshot_png.cpp
+@@ -129,9 +129,11 @@ public:
+ 			sig_bit.gray  = 8;
+ 			png_set_sBIT(png_ptr, info_ptr, &sig_bit);
+ 
+-			if constexpr (std::endian::native == std::endian::little) {
++			if constexpr (std::is_same_v<Colour, ColourBGRA>) {
+ 				png_set_bgr(png_ptr);
+ 				png_set_filler(png_ptr, 0, PNG_FILLER_AFTER);
++			} else if constexpr (std::is_same_v<Colour, ColourRGBA>) {
++				png_set_filler(png_ptr, 0, PNG_FILLER_AFTER);
+ 			} else {
+ 				png_set_filler(png_ptr, 0, PNG_FILLER_BEFORE);
+ 			}
+diff --git a/src/stdafx.h b/src/stdafx.h
+index d125c64..7c0dbd2 100644
+--- a/src/stdafx.h
++++ b/src/stdafx.h
+@@ -221,8 +221,8 @@ using namespace std::literals::string_view_literals;
+ #define debug_inline
+ #endif
+ 
+-/* This is already defined in unix, but not in QNX Neutrino (6.x) or Cygwin. */
+-#if (!defined(UNIX) && !defined(__HAIKU__)) || defined(__QNXNTO__) || defined(__CYGWIN__)
++/* This is already defined in unix, but not in QNX Neutrino (6.x), Cygwin, or PS Vita newlib. */
++#if (!defined(UNIX) && !defined(__HAIKU__)) || defined(__QNXNTO__) || defined(__CYGWIN__) || defined(__vita__)
+ 	typedef unsigned int uint;
+ #endif
+ 
+@@ -230,8 +230,8 @@ using namespace std::literals::string_view_literals;
+ #	define PERSONAL_DIR ""
+ #endif
+ 
+-/* Define the the platforms that use XDG */
+-#if defined(WITH_PERSONAL_DIR) && defined(UNIX) && !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
++/* Define the platforms that use XDG */
++#if defined(WITH_PERSONAL_DIR) && defined(UNIX) && !defined(__APPLE__) && !defined(__EMSCRIPTEN__) && !defined(__vita__)
+ #	define USE_XDG
+ #endif
+ 
+diff --git a/src/tests/CMakeLists.txt b/src/tests/CMakeLists.txt
+index 31ca8e9..91535c4 100644
+--- a/src/tests/CMakeLists.txt
++++ b/src/tests/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ add_test_files(
+     alternating_iterator.cpp
+     bitmath_func.cpp
++    controller.cpp
+     enum_over_optimisation.cpp
+     flatset_type.cpp
+     history_func.cpp
+diff --git a/src/tests/controller.cpp b/src/tests/controller.cpp
+new file mode 100644
+index 0000000..c7858bc
+--- /dev/null
++++ b/src/tests/controller.cpp
+@@ -0,0 +1,118 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file controller.cpp Unit tests for remappable controller and dual-touch configuration. */
++
++#include "../stdafx.h"
++#include "../3rdparty/catch2/catch.hpp"
++#include "../controller.h"
++#include "../ini_type.h"
++
++#include "../safeguards.h"
++
++TEST_CASE("ControllerConfig defaults keep rear touchpad unbound")
++{
++	ControllerConfig cfg;
++
++	/* Physical Vita defaults */
++	CHECK(cfg.GetBinding(ControllerButton::Cross) == ControllerAction::LeftClick);
++	CHECK(cfg.GetBinding(ControllerButton::Circle) == ControllerAction::RightClick);
++	CHECK(cfg.GetBinding(ControllerButton::Square) == ControllerAction::ZoomIn);
++	CHECK(cfg.GetBinding(ControllerButton::Triangle) == ControllerAction::ZoomOut);
++	CHECK(cfg.GetBinding(ControllerButton::L1) == ControllerAction::ModifierShift);
++	CHECK(cfg.GetBinding(ControllerButton::R1) == ControllerAction::ModifierCtrl);
++	CHECK(cfg.left_stick_mode == StickMode::MoveCursor);
++	CHECK(cfg.right_stick_mode == StickMode::PanMap);
++
++	/* Front touchscreen enabled in Touchpad mode */
++	CHECK(cfg.front_touch_mode == FrontTouchMode::Touchpad);
++
++	/* Rear touchpad MUST be disabled and all 4 rear zones unbound by default */
++	CHECK(cfg.rear_touch_mode == RearTouchMode::Disabled);
++	CHECK(cfg.GetBinding(ControllerButton::RearTopLeft) == ControllerAction::None);
++	CHECK(cfg.GetBinding(ControllerButton::RearTopRight) == ControllerAction::None);
++	CHECK(cfg.GetBinding(ControllerButton::RearBottomLeft) == ControllerAction::None);
++	CHECK(cfg.GetBinding(ControllerButton::RearBottomRight) == ControllerAction::None);
++}
++
++TEST_CASE("ControllerConfig INI save and load round-trip")
++{
++	ControllerConfig orig;
++	orig.SetBinding(ControllerButton::Cross, ControllerAction::RightClick);
++	orig.SetBinding(ControllerButton::Circle, ControllerAction::LeftClick);
++	orig.SetBinding(ControllerButton::RearTopLeft, ControllerAction::ModifierCtrl);
++	orig.SetBinding(ControllerButton::RearTopRight, ControllerAction::ZoomIn);
++	orig.SetBinding(ControllerButton::RearBottomLeft, ControllerAction::FastForward);
++	orig.SetBinding(ControllerButton::RearBottomRight, ControllerAction::OnScreenKeyboard);
++	orig.left_stick_mode = StickMode::PanMap;
++	orig.right_stick_mode = StickMode::MoveCursor;
++	orig.cursor_speed = 15;
++	orig.pan_speed = 12;
++	orig.deadzone_percent = 25;
++	orig.invert_left_y = true;
++	orig.invert_right_y = true;
++	orig.front_touch_mode = FrontTouchMode::Direct;
++	orig.front_touch_sensitivity = 180;
++	orig.front_touch_tap_click = false;
++	orig.front_touch_two_finger_right_click = false;
++	orig.front_touch_pinch_zoom = false;
++	orig.rear_touch_mode = RearTouchMode::Zones4;
++	orig.rear_touch_sensitivity = 140;
++
++	IniFile ini{};
++	orig.Save(ini);
++
++	ControllerConfig loaded;
++	loaded.Load(ini);
++
++	CHECK(loaded.GetBinding(ControllerButton::Cross) == ControllerAction::RightClick);
++	CHECK(loaded.GetBinding(ControllerButton::Circle) == ControllerAction::LeftClick);
++	CHECK(loaded.GetBinding(ControllerButton::RearTopLeft) == ControllerAction::ModifierCtrl);
++	CHECK(loaded.GetBinding(ControllerButton::RearTopRight) == ControllerAction::ZoomIn);
++	CHECK(loaded.GetBinding(ControllerButton::RearBottomLeft) == ControllerAction::FastForward);
++	CHECK(loaded.GetBinding(ControllerButton::RearBottomRight) == ControllerAction::OnScreenKeyboard);
++	CHECK(loaded.left_stick_mode == StickMode::PanMap);
++	CHECK(loaded.right_stick_mode == StickMode::MoveCursor);
++	CHECK(loaded.cursor_speed == 15);
++	CHECK(loaded.pan_speed == 12);
++	CHECK(loaded.deadzone_percent == 25);
++	CHECK(loaded.invert_left_y == true);
++	CHECK(loaded.invert_right_y == true);
++	CHECK(loaded.front_touch_mode == FrontTouchMode::Direct);
++	CHECK(loaded.front_touch_sensitivity == 180);
++	CHECK(loaded.front_touch_tap_click == false);
++	CHECK(loaded.front_touch_two_finger_right_click == false);
++	CHECK(loaded.front_touch_pinch_zoom == false);
++	CHECK(loaded.rear_touch_mode == RearTouchMode::Zones4);
++	CHECK(loaded.rear_touch_sensitivity == 140);
++}
++
++TEST_CASE("ControllerConfig rear touch 4-zone hit testing")
++{
++	CHECK(ControllerConfig::RearZoneFromCoords(0.1f, 0.1f) == ControllerButton::RearTopLeft);
++	CHECK(ControllerConfig::RearZoneFromCoords(0.9f, 0.1f) == ControllerButton::RearTopRight);
++	CHECK(ControllerConfig::RearZoneFromCoords(0.1f, 0.9f) == ControllerButton::RearBottomLeft);
++	CHECK(ControllerConfig::RearZoneFromCoords(0.9f, 0.9f) == ControllerButton::RearBottomRight);
++}
++
++TEST_CASE("ControllerConfig analog stick radial deadzone and curve")
++{
++	/* Inside 20% deadzone -> exactly zero */
++	auto [zx, zy] = ControllerConfig::ApplyStickDeadzoneAndCurve(0.10f, -0.10f, 20, false);
++	CHECK(zx == 0.0f);
++	CHECK(zy == 0.0f);
++
++	/* Full deflection right -> +1.0 */
++	auto [fx, fy] = ControllerConfig::ApplyStickDeadzoneAndCurve(1.0f, 0.0f, 20, false);
++	CHECK(fx == Approx(1.0f).margin(0.01f));
++	CHECK(fy == Approx(0.0f).margin(0.01f));
++
++	/* Inverted Y flips sign */
++	auto [ix, iy] = ControllerConfig::ApplyStickDeadzoneAndCurve(0.0f, 1.0f, 20, true);
++	CHECK(ix == Approx(0.0f).margin(0.01f));
++	CHECK(iy == Approx(-1.0f).margin(0.01f));
++}
+diff --git a/src/toolbar_gui.cpp b/src/toolbar_gui.cpp
+index ae5cead..c152856 100644
+--- a/src/toolbar_gui.cpp
++++ b/src/toolbar_gui.cpp
+@@ -10,6 +10,7 @@
+ #include "stdafx.h"
+ #include "core/geometry_func.hpp"
+ #include "gui.h"
++#include "controller.h"
+ #include "spritecache.h"
+ #include "window_gui.h"
+ #include "window_func.h"
+@@ -244,6 +245,7 @@ static CallBackFunction ToolbarFastForwardClick(Window *)
+  */
+ enum class OptionMenuEntries : uint8_t {
+ 	GameOptions, ///< Open game options window.
++	Controls, ///< Open controller & touch remapping window.
+ 	AISettings, ///< Open AI settings window.
+ 	GameScriptSettings, ///< Open GS settings window.
+ 	NewGRFSettings, ///< Open NewGRF settings window.
+@@ -276,6 +278,7 @@ static CallBackFunction ToolbarOptionsClick(Window *w)
+ {
+ 	DropDownList list;
+ 	list.push_back(MakeDropDownListStringItem(STR_SETTINGS_MENU_GAME_OPTIONS, OptionMenuEntries::GameOptions));
++	list.push_back(MakeDropDownListStringItem(STR_SETTINGS_MENU_CONTROLS, OptionMenuEntries::Controls));
+ 	/* Changes to the per-AI settings don't get send from the server to the clients. Clients get
+ 	 * the settings once they join but never update it. As such don't show the window at all
+ 	 * to network clients. */
+@@ -319,6 +322,7 @@ static CallBackFunction MenuClickSettings(int index)
+ {
+ 	switch (OptionMenuEntries(index)) {
+ 		case OptionMenuEntries::GameOptions: ShowGameOptions(); return CallBackFunction::None;
++		case OptionMenuEntries::Controls: ShowControllerSettingsWindow(); return CallBackFunction::None;
+ 		case OptionMenuEntries::AISettings: ShowAIConfigWindow(); return CallBackFunction::None;
+ 		case OptionMenuEntries::GameScriptSettings: ShowGSConfigWindow(); return CallBackFunction::None;
+ 		case OptionMenuEntries::NewGRFSettings: ShowNewGRFSettings(!_networking && _settings_client.gui.UserIsAllowedToChangeNewGRFs(), true, true, _grfconfig); return CallBackFunction::None;
+diff --git a/src/video/sdl3_v.cpp b/src/video/sdl3_v.cpp
+index a50ef6d..d3e0646 100644
+--- a/src/video/sdl3_v.cpp
++++ b/src/video/sdl3_v.cpp
+@@ -19,6 +19,7 @@
+ #include "../fileio_func.h"
+ #include "../framerate_type.h"
+ #include "../window_func.h"
++#include "../controller.h"
+ #include "sdl3_v.h"
+ #include <SDL3/SDL.h>
+ #include <SDL3/SDL_events.h>
+@@ -105,6 +106,12 @@ static void FindResolutions()
+ {
+ 	_resolutions.clear();
+ 
++#ifdef __vita__
++	/* PS Vita PCH-1000 (OLED) native display resolution. */
++	_resolutions.emplace_back(960, 544);
++	return;
++#endif
++
+ 	for (SDL_DisplayID display : SDLRange<SDL_DisplayID>(SDL_GetDisplays)) {
+ 		for (SDL_DisplayMode *mode : SDLRange<SDL_DisplayMode*>(SDL_GetFullscreenDisplayModes, display)) {
+ 			if (mode->w < 640 || mode->h < 480) continue;
+@@ -196,11 +203,18 @@ bool VideoDriver_SDL_Base::CreateMainWindow(uint w, uint h, uint flags)
+ {
+ 	if (this->sdl_window != nullptr) return true;
+ 
++#ifdef __vita__
++	w = 960;
++	h = 544;
++	_fullscreen = true;
++	flags |= SDL_WINDOW_FULLSCREEN;
++#else
+ 	flags |= SDL_WINDOW_RESIZABLE;
+ 
+ 	if (_fullscreen) {
+ 		flags |= SDL_WINDOW_FULLSCREEN;
+ 	}
++#endif
+ 
+ 	std::string caption = VideoDriver::GetCaption();
+ 	this->sdl_window = SDL_CreateWindow(caption.c_str(), w, h, flags);
+@@ -453,8 +467,11 @@ bool VideoDriver_SDL_Base::PollEvent()
+ 
+ 	if (!SDL_PollEvent(&ev)) return false;
+ 
++	if (ControllerManager::Get().HandleSdlEvent(ev)) return true;
++
+ 	switch (ev.type) {
+ 		case SDL_EVENT_MOUSE_MOTION: {
++			if (ev.motion.which == SDL_TOUCH_MOUSEID) break;
+ 			int32_t x = ev.motion.x;
+ 			int32_t y = ev.motion.y;
+ 
+@@ -490,6 +507,7 @@ bool VideoDriver_SDL_Base::PollEvent()
+ 		}
+ 
+ 		case SDL_EVENT_MOUSE_BUTTON_DOWN:
++			if (ev.button.which == SDL_TOUCH_MOUSEID) break;
+ 			if (_rightclick_emulate && SDL_GetModState() & SDL_KMOD_CTRL) {
+ 				ev.button.button = SDL_BUTTON_RIGHT;
+ 			}
+@@ -525,6 +543,7 @@ bool VideoDriver_SDL_Base::PollEvent()
+ 			break;
+ 
+ 		case SDL_EVENT_MOUSE_BUTTON_UP:
++			if (ev.button.which == SDL_TOUCH_MOUSEID) break;
+ 			if (_rightclick_emulate) {
+ 				_input_pressed.Reset({ControlInput::Left, ControlInput::Right});
+ 				_input_clicked.Reset(ControlInput::Left);
+@@ -632,6 +651,15 @@ static std::optional<std::string_view> InitializeSDL()
+ #ifdef SDL_HINT_APP_NAME
+ 	SDL_SetHint(SDL_HINT_APP_NAME, "OpenTTD");
+ #endif
++	/* Handle front and rear touch directly via ControllerManager instead of synthetic mouse events. */
++	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
++	SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
++#ifdef __vita__
++	/* Lock PlayStation Vita PCH-1000 OLED native 960x544 output and enable both touch panels for SDL events. */
++	SDL_SetHint(SDL_HINT_VITA_RESOLUTION, "544");
++	SDL_SetHint(SDL_HINT_VITA_ENABLE_FRONT_TOUCH, "1");
++	SDL_SetHint(SDL_HINT_VITA_ENABLE_BACK_TOUCH, "1");
++#endif
+ 
+ 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) return SDL_GetError();
+ 	return std::nullopt;
+@@ -643,7 +671,12 @@ static std::optional<std::string_view> InitializeSDL()
+  */
+ std::optional<std::string_view> VideoDriver_SDL_Base::Initialize()
+ {
++#ifdef __vita__
++	_cur_resolution = { 960, 544 };
++	_fullscreen = true;
++#else
+ 	this->UpdateAutoResolution();
++#endif
+ 
+ 	auto error = InitializeSDL();
+ 	if (error) return error;
+@@ -689,6 +722,9 @@ std::optional<std::string_view> VideoDriver_SDL_Base::Start(const StringList &pa
+ 	SDL_StopTextInput(this->sdl_window);
+ 	this->edit_box_focused = false;
+ 
++	ControllerManager::Get().Initialize();
++	this->last_input_tick = std::chrono::steady_clock::now();
++
+ #ifdef __EMSCRIPTEN__
+ 	this->is_game_threaded = false;
+ #else
+@@ -700,6 +736,7 @@ std::optional<std::string_view> VideoDriver_SDL_Base::Start(const StringList &pa
+ 
+ void VideoDriver_SDL_Base::Stop()
+ {
++	ControllerManager::Get().Shutdown();
+ 	SDL_QuitSubSystem(SDL_INIT_VIDEO);
+ 	if (!SDL_WasInit(SDL_INIT_AUDIO)) {
+ 		SDL_Quit(); // If there's nothing left, quit SDL
+@@ -708,23 +745,29 @@ void VideoDriver_SDL_Base::Stop()
+ 
+ void VideoDriver_SDL_Base::InputLoop()
+ {
++	auto now = std::chrono::steady_clock::now();
++	float delta_s = std::chrono::duration<float>(now - this->last_input_tick).count();
++	this->last_input_tick = now;
++
++	ControllerManager &ctrl = ControllerManager::Get();
++	ctrl.Tick(delta_s);
++
+ 	uint32_t mod = SDL_GetModState();
+ 	const bool *key_states = SDL_GetKeyboardState(nullptr);
+ 
+ 	bool old_ctrl_pressed = IsCtrlPressed();
+ 
+-	_input_pressed.Set(ControlInput::Ctrl, (mod & SDL_KMOD_CTRL) != 0);
+-	_input_pressed.Set(ControlInput::Shift, (mod & SDL_KMOD_SHIFT) != 0);
++	_input_pressed.Set(ControlInput::Ctrl, (mod & SDL_KMOD_CTRL) != 0 || ctrl.IsActionHeld(ControllerAction::ModifierCtrl));
++	_input_pressed.Set(ControlInput::Shift, (mod & SDL_KMOD_SHIFT) != 0 || ctrl.IsActionHeld(ControllerAction::ModifierShift));
+ 
+-	/* Speedup when pressing tab, except when using ALT+TAB
+-	 * to switch to another application. */
+-	this->fast_forward_key_pressed = key_states[SDL_SCANCODE_TAB] && (mod & SDL_KMOD_ALT) == 0;
++	/* Speedup when pressing tab (except ALT+TAB) or controller FastForward binding. */
++	this->fast_forward_key_pressed = (key_states[SDL_SCANCODE_TAB] && (mod & SDL_KMOD_ALT) == 0) || ctrl.IsActionHeld(ControllerAction::FastForward);
+ 
+-	/* Determine which directional keys are down. */
+-	_dirkeys.Set(DirectionKey::Left, key_states[SDL_SCANCODE_LEFT]);
+-	_dirkeys.Set(DirectionKey::Up, key_states[SDL_SCANCODE_UP]);
+-	_dirkeys.Set(DirectionKey::Right, key_states[SDL_SCANCODE_RIGHT]);
+-	_dirkeys.Set(DirectionKey::Down, key_states[SDL_SCANCODE_DOWN]);
++	/* Determine which directional keys are down (keyboard or controller). */
++	_dirkeys.Set(DirectionKey::Left, key_states[SDL_SCANCODE_LEFT] || ctrl.IsActionHeld(ControllerAction::PanLeft));
++	_dirkeys.Set(DirectionKey::Up, key_states[SDL_SCANCODE_UP] || ctrl.IsActionHeld(ControllerAction::PanUp));
++	_dirkeys.Set(DirectionKey::Right, key_states[SDL_SCANCODE_RIGHT] || ctrl.IsActionHeld(ControllerAction::PanRight));
++	_dirkeys.Set(DirectionKey::Down, key_states[SDL_SCANCODE_DOWN] || ctrl.IsActionHeld(ControllerAction::PanDown));
+ 
+ 	if (old_ctrl_pressed != IsCtrlPressed()) HandleCtrlChanged();
+ }
+@@ -789,6 +832,11 @@ bool VideoDriver_SDL_Base::ChangeResolution(int w, int h)
+ 
+ bool VideoDriver_SDL_Base::ToggleFullscreen(bool fullscreen)
+ {
++#ifdef __vita__
++	(void)fullscreen;
++	_fullscreen = true;
++	return true;
++#endif
+ 	/* Remember current window size */
+ 	int w, h;
+ 	SDL_GetWindowSize(this->sdl_window, &w, &h);
+@@ -827,6 +875,9 @@ bool VideoDriver_SDL_Base::AfterBlitterChange()
+ 
+ Dimension VideoDriver_SDL_Base::GetScreenSize() const
+ {
++#ifdef __vita__
++	return { 960, 544 };
++#endif
+ 	const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(this->sdl_window));
+ 	if (mode == nullptr) return VideoDriver::GetScreenSize();
+ 
+diff --git a/src/video/sdl3_v.h b/src/video/sdl3_v.h
+index 3c15852..4ef4212 100644
+--- a/src/video/sdl3_v.h
++++ b/src/video/sdl3_v.h
+@@ -107,6 +107,7 @@ private:
+ 	bool edit_box_focused = false;
+ 
+ 	int startup_display = 0; ///< The display to show OpenTTD on when starting.
++	std::chrono::steady_clock::time_point last_input_tick{}; ///< Timestamp of last input tick for smooth analog controller movement.
+ };
+ 
+ #endif /* VIDEO_SDL_H */
+diff --git a/src/widgets/CMakeLists.txt b/src/widgets/CMakeLists.txt
+index a69f7e7..5c5c96c 100644
+--- a/src/widgets/CMakeLists.txt
++++ b/src/widgets/CMakeLists.txt
+@@ -8,6 +8,7 @@ add_files(
+     cheat_widget.h
+     company_widget.h
+     console_widget.h
++    controller_widget.h
+     date_widget.h
+     depot_widget.h
+     dock_widget.h
+diff --git a/src/widgets/controller_widget.h b/src/widgets/controller_widget.h
+new file mode 100644
+index 0000000..d719932
+--- /dev/null
++++ b/src/widgets/controller_widget.h
+@@ -0,0 +1,72 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file controller_widget.h Types related to the controller & touch remapping window. */
++
++#ifndef WIDGETS_CONTROLLER_WIDGET_H
++#define WIDGETS_CONTROLLER_WIDGET_H
++
++/** Widgets of the #ControllerSettingsWindow class. */
++enum ControllerSettingsWidgets : WidgetID {
++	WID_CS_TAB_BUTTONS,            ///< Buttons tab.
++	WID_CS_TAB_STICKS,             ///< Sticks tab.
++	WID_CS_TAB_FRONT_TOUCH,        ///< Front Touch tab.
++	WID_CS_TAB_REAR_TOUCH,         ///< Rear Touch tab.
++	WID_CS_TAB_SELECTION,          ///< Stacked tab container.
++
++	/* Buttons tab */
++	WID_CS_BUTTON_LIST,            ///< Scrollable list of physical buttons and their bindings.
++	WID_CS_BUTTON_SCROLLBAR,       ///< Scrollbar for button list.
++	WID_CS_SELECTED_BUTTON_LABEL,  ///< Name of the selected physical button.
++	WID_CS_ACTION_DROPDOWN,        ///< Dropdown to pick the action bound to the selected button.
++	WID_CS_DETECT_BUTTON,          ///< Interactive press-button capture toggle.
++	WID_CS_UNBIND_BUTTON,          ///< Unbind selected button.
++
++	/* Sticks tab */
++	WID_CS_LEFT_STICK_DROPDOWN,    ///< Left stick mode dropdown.
++	WID_CS_RIGHT_STICK_DROPDOWN,   ///< Right stick mode dropdown.
++	WID_CS_CURSOR_SPEED_SLIDER,    ///< Cursor speed slider.
++	WID_CS_CURSOR_SPEED_VALUE,     ///< Cursor speed readout.
++	WID_CS_PAN_SPEED_SLIDER,       ///< Map pan speed slider.
++	WID_CS_PAN_SPEED_VALUE,        ///< Map pan speed readout.
++	WID_CS_DEADZONE_SLIDER,        ///< Stick deadzone slider.
++	WID_CS_DEADZONE_VALUE,         ///< Stick deadzone readout.
++	WID_CS_INVERT_LEFT_Y,          ///< Invert left stick Y toggle.
++	WID_CS_INVERT_LEFT_Y_TEXT,     ///< Invert left stick Y label.
++	WID_CS_INVERT_RIGHT_Y,         ///< Invert right stick Y toggle.
++	WID_CS_INVERT_RIGHT_Y_TEXT,    ///< Invert right stick Y label.
++
++	/* Front Touch tab */
++	WID_CS_FRONT_MODE_DROPDOWN,    ///< Front touch mode dropdown.
++	WID_CS_FRONT_SENS_SLIDER,      ///< Front touch sensitivity slider.
++	WID_CS_FRONT_SENS_VALUE,       ///< Front touch sensitivity readout.
++	WID_CS_FRONT_TAP_CLICK,        ///< Tap to left-click toggle.
++	WID_CS_FRONT_TAP_CLICK_TEXT,   ///< Tap to left-click label.
++	WID_CS_FRONT_TWO_FINGER,       ///< Two-finger right-click toggle.
++	WID_CS_FRONT_TWO_FINGER_TEXT,  ///< Two-finger right-click label.
++	WID_CS_FRONT_PINCH_ZOOM,       ///< Two-finger pinch zoom toggle.
++	WID_CS_FRONT_PINCH_ZOOM_TEXT,  ///< Two-finger pinch zoom label.
++	WID_CS_FRONT_GESTURE_HELP,     ///< Gesture guide text.
++
++	/* Rear Touch tab */
++	WID_CS_REAR_MODE_DROPDOWN,     ///< Rear touch mode dropdown (Disabled by default).
++	WID_CS_REAR_SENS_SLIDER,       ///< Rear touch sensitivity slider.
++	WID_CS_REAR_SENS_VALUE,        ///< Rear touch sensitivity readout.
++	WID_CS_REAR_TL_DROPDOWN,       ///< Rear Top-Left (L2) action dropdown.
++	WID_CS_REAR_TR_DROPDOWN,       ///< Rear Top-Right (R2) action dropdown.
++	WID_CS_REAR_BL_DROPDOWN,       ///< Rear Bottom-Left (L3) action dropdown.
++	WID_CS_REAR_BR_DROPDOWN,       ///< Rear Bottom-Right (R3) action dropdown.
++	WID_CS_REAR_DETECT_BUTTON,     ///< Detect rear touch zone toggle.
++	WID_CS_REAR_HELP,              ///< Rear touchpad explanation text.
++
++	/* Footer */
++	WID_CS_STATUS_TEXT,            ///< Live input monitor / capture status.
++	WID_CS_RESET_DEFAULTS,         ///< Reset all bindings to defaults.
++	WID_CS_SAVE,                   ///< Save to controller.cfg.
++};
++
++#endif /* WIDGETS_CONTROLLER_WIDGET_H */
+diff --git a/src/widgets/intro_widget.h b/src/widgets/intro_widget.h
+index 6d44340..87bb362 100644
+--- a/src/widgets/intro_widget.h
++++ b/src/widgets/intro_widget.h
+@@ -23,6 +23,7 @@ enum SelectGameIntroWidgets : WidgetID {
+ 	WID_SGI_TRANSLATION_SELECTION, ///< Translation selection.
+ 	WID_SGI_TRANSLATION,           ///< Translation errors.
+ 	WID_SGI_OPTIONS,               ///< Options button.
++	WID_SGI_CONTROLS,              ///< Controller & touch remapping button.
+ 	WID_SGI_HIGHSCORE,             ///< Highscore button.
+ 	WID_SGI_HELP,                  ///< Help and manuals button.
+ 	WID_SGI_CONTENT_DOWNLOAD,      ///< Content Download button.
+diff --git a/src/window_type.h b/src/window_type.h
+index ca1f512..eb72b90 100644
+--- a/src/window_type.h
++++ b/src/window_type.h
+@@ -748,6 +748,7 @@ enum class WindowClass : uint16_t {
+ 	 *   - 0 = #HelpWindowWidgets
+ 	 */
+ 	Help,
++	ControllerSettings,
+ 
+ 	Invalid = 0xFFFF, ///< Invalid window.
+ };
+-- 
+2.56.0
+

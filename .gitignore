@@ -9,6 +9,9 @@ eboot.bin
 toolchain/vitasdk/
 toolchain/vdpm/
 
+# Upstream OpenTTD clone (tracked in its own git repo on branch 'psvita'; patch exported to vita/patches/)
+openttd/
+
 # macOS / editor clutter
 .DS_Store
 *.swp
