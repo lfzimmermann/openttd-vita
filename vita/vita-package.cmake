@@ -5,8 +5,8 @@ set(VITA_APP_NAME "OpenTTD")
 set(VITA_TITLEID "OTTD00001")
 set(VITA_VERSION "17.00")
 
-# Set title/app metadata in param.sfo (PS Vita OLED 960x544, safe homebrew)
-set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d PARENTAL_LEVEL=1")
+# Set title/app metadata in param.sfo (PS Vita OLED 960x544, +109 MiB extended memory via ATTRIBUTE2=12)
+set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d PARENTAL_LEVEL=1 -d ATTRIBUTE2=12")
 
 vita_create_self(eboot.bin openttd)
 
@@ -19,7 +19,7 @@ set(VITA_VPK_OUTPUT "${CMAKE_BINARY_DIR}/openttd.vpk")
 
 add_custom_command(
     OUTPUT "${VITA_PARAM_SFO}"
-    COMMAND "${VITA_MKSFOEX}" -d PARENTAL_LEVEL=1 -s "APP_VER=${VITA_VERSION}" -s "TITLE_ID=${VITA_TITLEID}" "${VITA_APP_NAME}" "${VITA_PARAM_SFO}"
+    COMMAND "${VITA_MKSFOEX}" -d PARENTAL_LEVEL=1 -d ATTRIBUTE2=12 -s "APP_VER=${VITA_VERSION}" -s "TITLE_ID=${VITA_TITLEID}" "${VITA_APP_NAME}" "${VITA_PARAM_SFO}"
     DEPENDS eboot.bin-self
     COMMENT "Generating PS Vita param.sfo (${VITA_TITLEID})"
     VERBATIM

@@ -1,7 +1,7 @@
 From 5cd96d26961abb3e4e783a285fefa5bcb8d78fb4 Mon Sep 17 00:00:00 2001
 From: lfzimmermann <luca-zimmermann@kagenao.de>
 Date: Mon, 28 Dec 2026 00:59:10 +0900
-Subject: [PATCH] Port OpenTTD to PS Vita (PCH-1000 OLED) with remappable
+Subject: [PATCH 1/2] Port OpenTTD to PS Vita (PCH-1000 OLED) with remappable
  controller and front/rear touch
 
 ---
@@ -3842,6 +3842,313 @@ index ca1f512..eb72b90 100644
  
  	Invalid = 0xFFFF, ///< Invalid window.
  };
+-- 
+2.56.0
+
+
+From 44c60a6c3f0f4948a57b94c5667f70a5269b40e2 Mon Sep 17 00:00:00 2001
+From: lfzimmermann <luca-zimmermann@kagenao.de>
+Date: Mon, 28 Dec 2026 01:09:14 +0900
+Subject: [PATCH 2/2] Fix PS Vita boot: extended RAM mode, native sceIo
+ directory scan, bootstrap GUI, boot log, and error dialog
+
+---
+ src/bootstrap_gui.cpp               |  2 +-
+ src/fileio.cpp                      | 57 +++++++++++++++++++++++++++++
+ src/fontcache/freetypefontcache.cpp |  9 +++++
+ src/os/unix/unix.cpp                | 14 +++++++
+ src/os/unix/unix_main.cpp           | 25 ++++++++++++-
+ src/strings.cpp                     | 36 ++++++++++++++++++
+ 6 files changed, 140 insertions(+), 3 deletions(-)
+
+diff --git a/src/bootstrap_gui.cpp b/src/bootstrap_gui.cpp
+index 0589605..2099588 100644
+--- a/src/bootstrap_gui.cpp
++++ b/src/bootstrap_gui.cpp
+@@ -369,7 +369,7 @@ bool HandleBootstrap()
+ 	if (BlitterFactory::GetCurrentBlitter()->GetScreenDepth() == 0) goto failure;
+ 
+ 	/* If there is no network or no non-sprite font, then there is nothing we can do. Go straight to failure. */
+-#if defined(__EMSCRIPTEN__) || (defined(_WIN32) && defined(WITH_UNISCRIBE)) || (defined(WITH_FREETYPE) && (defined(WITH_FONTCONFIG) || defined(__APPLE__))) || defined(WITH_COCOA)
++#if defined(__EMSCRIPTEN__) || (defined(_WIN32) && defined(WITH_UNISCRIBE)) || (defined(WITH_FREETYPE) && (defined(WITH_FONTCONFIG) || defined(__APPLE__) || defined(__vita__))) || defined(WITH_COCOA)
+ 	if (!_network_available) goto failure;
+ 
+ 	/* First tell the game we're bootstrapping. */
+diff --git a/src/fileio.cpp b/src/fileio.cpp
+index 5482274..6201945 100644
+--- a/src/fileio.cpp
++++ b/src/fileio.cpp
+@@ -21,6 +21,8 @@
+ #include <storage/FindDirectory.h>
+ #elif defined(__vita__)
+ #include <unistd.h>
++#include <psp2/io/dirent.h>
++#include <psp2/io/stat.h>
+ #else
+ #include <unistd.h>
+ #include <pwd.h>
+@@ -134,6 +136,14 @@ bool FioCheckFileExists(std::string_view filename, Subdirectory subdir)
+  */
+ bool FileExists(std::string_view filename)
+ {
++#ifdef __vita__
++	std::string clean{filename};
++	while (clean.size() > 1 && clean.back() == '/' && clean[clean.size() - 2] != ':') {
++		clean.pop_back();
++	}
++	SceIoStat st{};
++	return sceIoGetstat(clean.c_str(), &st) >= 0;
++#endif
+ 	std::error_code ec;
+ 	return std::filesystem::exists(OTTD2FS(filename), ec);
+ }
+@@ -322,6 +332,24 @@ std::optional<FileHandle> FioFOpenFile(std::string_view filename, std::string_vi
+  */
+ void FioCreateDirectory(const std::string &name)
+ {
++#ifdef __vita__
++	std::string clean = name;
++	while (clean.size() > 1 && clean.back() == '/' && clean[clean.size() - 2] != ':') {
++		clean.pop_back();
++	}
++	size_t pos = clean.find(':');
++	pos = (pos == std::string::npos) ? 0 : pos + 1;
++	while (pos < clean.size()) {
++		size_t slash = clean.find('/', pos + 1);
++		std::string sub = (slash == std::string::npos) ? clean : clean.substr(0, slash);
++		if (!sub.empty() && sub.back() != ':') {
++			sceIoMkdir(sub.c_str(), 0777);
++		}
++		if (slash == std::string::npos) break;
++		pos = slash;
++	}
++	return;
++#endif
+ 	/* Ignore directory creation errors; they'll surface later on. */
+ 	std::error_code error_code;
+ 	std::filesystem::create_directories(OTTD2FS(name), error_code);
+@@ -1143,6 +1171,35 @@ static uint ScanPath(FileScanner *fs, std::string_view extension, const std::fil
+ {
+ 	uint num = 0;
+ 
++#ifdef __vita__
++	std::string dir_str = path.string();
++	while (dir_str.size() > 1 && dir_str.back() == '/' && dir_str[dir_str.size() - 2] != ':') {
++		dir_str.pop_back();
++	}
++	SceUID dfd = sceIoDopen(dir_str.c_str());
++	if (dfd < 0) {
++		Debug(Facility::Misc, Severity::Trace3, "Unable to open directory {} (0x{:08x})", dir_str, static_cast<uint32_t>(dfd));
++		return 0;
++	}
++	SceIoDirent entry{};
++	while (sceIoDread(dfd, &entry) > 0) {
++		std::string_view name{entry.d_name};
++		if (name == "." || name == "..") continue;
++		std::string full = dir_str;
++		if (!full.empty() && full.back() != '/' && full.back() != ':') full.push_back('/');
++		full += name;
++		if (SCE_S_ISDIR(entry.d_stat.st_mode)) {
++			if (!recursive) continue;
++			num += ScanPath(fs, extension, full, basepath_length, recursive);
++		} else if (SCE_S_ISREG(entry.d_stat.st_mode)) {
++			if (!MatchesExtension(extension, full)) continue;
++			if (fs->AddFile(full, basepath_length, {})) num++;
++		}
++	}
++	sceIoDclose(dfd);
++	return num;
++#endif
++
+ 	std::error_code error_code;
+ 	for (const auto &dir_entry : std::filesystem::directory_iterator(path, error_code)) {
+ 		if (dir_entry.is_directory()) {
+diff --git a/src/fontcache/freetypefontcache.cpp b/src/fontcache/freetypefontcache.cpp
+index a7902f6..ec4e60d 100644
+--- a/src/fontcache/freetypefontcache.cpp
++++ b/src/fontcache/freetypefontcache.cpp
+@@ -17,6 +17,7 @@
+ #include "../fileio_func.h"
+ #include "../error_func.h"
+ #include "../spritecache.h"
++#include "../strings_func.h"
+ #include "../zoom_func.h"
+ #include "../../os/unix/font_unix.h"
+ #include "truetypefontcache.h"
+@@ -269,6 +270,14 @@ public:
+ #ifdef WITH_FONTCONFIG
+ 		if (FontConfigFindFallbackFont(language_isocode, callback)) return true;
+ #endif /* WITH_FONTCONFIG */
++#ifdef __vita__
++		(void)language_isocode;
++		std::string bundled = FioFindFullPath(Subdirectory::Baseset, "OpenTTD-Sans.ttf");
++		if (!bundled.empty()) {
++			FontCache::AddFallback(callback->missing_fontsizes, bundled, 0);
++			return true;
++		}
++#endif /* __vita__ */
+ 
+ 		return false;
+ 	}
+diff --git a/src/os/unix/unix.cpp b/src/os/unix/unix.cpp
+index ef948d9..5830786 100644
+--- a/src/os/unix/unix.cpp
++++ b/src/os/unix/unix.cpp
+@@ -27,6 +27,10 @@
+ 
+ #ifdef WITH_SDL3
+ #include <SDL3/SDL_clipboard.h>
++#ifdef __vita__
++#include <SDL3/SDL_init.h>
++#include <SDL3/SDL_messagebox.h>
++#endif
+ #endif
+ 
+ #ifdef WITH_ICONV
+@@ -227,6 +231,16 @@ void ShowInfoI(std::string_view str)
+ #if !defined(__APPLE__)
+ void ShowOSErrorBox(std::string_view buf, bool)
+ {
++#ifdef __vita__
++	fmt::print(stderr, "[VITA FATAL ERROR] {}\n", buf);
++	fflush(stderr);
++#ifdef WITH_SDL3
++	if (!SDL_WasInit(SDL_INIT_VIDEO)) SDL_InitSubSystem(SDL_INIT_VIDEO);
++	std::string msg{buf};
++	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OpenTTD Error", msg.c_str(), nullptr);
++#endif
++	return;
++#endif
+ 	/* All unix systems, except OSX. Only use escape codes on a TTY. */
+ 	if (isatty(fileno(stderr))) {
+ 		fmt::print(stderr, "\033[1;31mError: {}\033[0;39m\n", buf);
+diff --git a/src/os/unix/unix_main.cpp b/src/os/unix/unix_main.cpp
+index d740bec..a5ac644 100644
+--- a/src/os/unix/unix_main.cpp
++++ b/src/os/unix/unix_main.cpp
+@@ -11,6 +11,7 @@
+ #include "../../openttd.h"
+ #include "../../crashlog.h"
+ #include "../../core/random_func.hpp"
++#include "../../core/format.hpp"
+ #include "../../string_func.h"
+ 
+ #include <time.h>
+@@ -23,10 +24,11 @@
+ #include <psp2/net/netctl.h>
+ #include <psp2/power.h>
+ #include <psp2/sysmodule.h>
++#include <cstdio>
+ #include <vector>
+ 
+-/* Reserve 220 MiB newlib heap and 4 MiB main-thread stack for OpenTTD on PS Vita. */
+-unsigned int _newlib_heap_size_user = 220 * 1024 * 1024;
++/* Reserve 160 MiB newlib heap and 4 MiB main-thread stack (paired with ATTRIBUTE2=12 extra RAM). */
++unsigned int _newlib_heap_size_user = 160 * 1024 * 1024;
+ unsigned int sceUserMainThreadStackSize = 4 * 1024 * 1024;
+ #endif
+ 
+@@ -45,6 +47,16 @@ int CDECL main(int argc, char *argv[])
+ 	sceIoMkdir("ux0:data", 0777);
+ 	sceIoMkdir("ux0:data/OpenTTD", 0777);
+ 
++	/* Redirect stdout and stderr unbuffered to ux0:data/OpenTTD/vita_boot.log for diagnostics. */
++	if (freopen("ux0:data/OpenTTD/vita_boot.log", "w", stdout) != nullptr) {
++		setvbuf(stdout, nullptr, _IONBF, 0);
++	}
++	if (freopen("ux0:data/OpenTTD/vita_boot.log", "a", stderr) != nullptr) {
++		setvbuf(stderr, nullptr, _IONBF, 0);
++	}
++	fmt::print(stderr, "[VITA] OpenTTD boot started (heap={} MiB)\n", _newlib_heap_size_user / (1024 * 1024));
++	fflush(stderr);
++
+ 	/* Initialize networking modules so online content (BaNaNaS) and multiplayer sockets work. */
+ 	bool net_loaded = (sceSysmoduleLoadModule(SCE_SYSMODULE_NET) == 0);
+ 	std::vector<uint8_t> net_mem;
+@@ -61,6 +73,8 @@ int CDECL main(int argc, char *argv[])
+ 		}
+ 		netctl_inited = (sceNetCtlInit() >= 0);
+ 	}
++	fmt::print(stderr, "[VITA] Net init: loaded={} net={} netctl={}\n", net_loaded ? 1 : 0, net_inited ? 1 : 0, netctl_inited ? 1 : 0);
++	fflush(stderr);
+ #endif
+ 
+ 	/* Make sure our arguments contain only valid UTF-8 characters. */
+@@ -74,6 +88,11 @@ int CDECL main(int argc, char *argv[])
+ 	if (params.empty()) {
+ 		params.emplace_back("app0:/eboot.bin");
+ 	}
++	/* Enable informative boot diagnostics to vita_boot.log. */
++	params.emplace_back("-d");
++	params.emplace_back("driver=3,misc=3,fontcache=2");
++	fmt::print(stderr, "[VITA] Entering openttd_main()\n");
++	fflush(stderr);
+ #endif
+ 
+ 	CrashLog::InitialiseCrashLog();
+@@ -87,6 +106,8 @@ int CDECL main(int argc, char *argv[])
+ 	int ret = openttd_main(params);
+ 
+ #ifdef __vita__
++	fmt::print(stderr, "[VITA] openttd_main() returned {}\n", ret);
++	fflush(stderr);
+ 	if (netctl_inited) sceNetCtlTerm();
+ 	if (net_inited) sceNetTerm();
+ 	if (net_loaded) sceSysmoduleUnloadModule(SCE_SYSMODULE_NET);
+diff --git a/src/strings.cpp b/src/strings.cpp
+index fdf6be0..02cc3de 100644
+--- a/src/strings.cpp
++++ b/src/strings.cpp
+@@ -42,6 +42,9 @@
+ 
+ #include "table/strings.h"
+ #include "table/control_codes.h"
++#ifdef __vita__
++#include <psp2/io/dirent.h>
++#endif
+ #include "3rdparty/fmt/std.h"
+ 
+ #include "strings_internal.h"
+@@ -2220,6 +2223,39 @@ static bool GetLanguageFileHeader(const std::string &file, LanguagePackHeader *h
+  */
+ static void FillLanguageList(const std::string &path)
+ {
++#ifdef __vita__
++	std::string dir_str = path;
++	while (dir_str.size() > 1 && dir_str.back() == '/' && dir_str[dir_str.size() - 2] != ':') {
++		dir_str.pop_back();
++	}
++	SceUID dfd = sceIoDopen(dir_str.c_str());
++	if (dfd < 0) {
++		Debug(Facility::Misc, Severity::Notice, "Unable to open language directory {} (0x{:08x})", dir_str, static_cast<uint32_t>(dfd));
++		return;
++	}
++	SceIoDirent entry{};
++	while (sceIoDread(dfd, &entry) > 0) {
++		std::string_view name{entry.d_name};
++		if (name == "." || name == ".." || !SCE_S_ISREG(entry.d_stat.st_mode)) continue;
++		if (!name.ends_with(".lng")) continue;
++
++		std::string file = dir_str;
++		if (!file.empty() && file.back() != '/' && file.back() != ':') file.push_back('/');
++		file += name;
++
++		LanguageMetadata lmd;
++		lmd.file = file;
++		if (!GetLanguageFileHeader(file, &lmd)) {
++			Debug(Facility::Misc, Severity::Notice, "{} is not a valid language file", file);
++		} else if (GetLanguage(lmd.newgrflangid) != nullptr) {
++			Debug(Facility::Misc, Severity::Notice, "{}'s language ID is already known", file);
++		} else {
++			_languages.push_back(std::move(lmd));
++		}
++	}
++	sceIoDclose(dfd);
++	return;
++#endif
+ 	std::error_code error_code;
+ 	for (const auto &dir_entry : std::filesystem::directory_iterator(OTTD2FS(path), error_code)) {
+ 		if (!dir_entry.is_regular_file()) continue;
 -- 
 2.56.0
 
