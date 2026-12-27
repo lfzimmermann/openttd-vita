@@ -1,7 +1,7 @@
 From 5cd96d26961abb3e4e783a285fefa5bcb8d78fb4 Mon Sep 17 00:00:00 2001
 From: lfzimmermann <luca-zimmermann@kagenao.de>
 Date: Mon, 28 Dec 2026 00:59:10 +0900
-Subject: [PATCH 1/2] Port OpenTTD to PS Vita (PCH-1000 OLED) with remappable
+Subject: [PATCH 1/3] Port OpenTTD to PS Vita (PCH-1000 OLED) with remappable
  controller and front/rear touch
 
 ---
@@ -3849,7 +3849,7 @@ index ca1f512..eb72b90 100644
 From 44c60a6c3f0f4948a57b94c5667f70a5269b40e2 Mon Sep 17 00:00:00 2001
 From: lfzimmermann <luca-zimmermann@kagenao.de>
 Date: Mon, 28 Dec 2026 01:09:14 +0900
-Subject: [PATCH 2/2] Fix PS Vita boot: extended RAM mode, native sceIo
+Subject: [PATCH 2/3] Fix PS Vita boot: extended RAM mode, native sceIo
  directory scan, bootstrap GUI, boot log, and error dialog
 
 ---
@@ -4149,6 +4149,455 @@ index fdf6be0..02cc3de 100644
  	std::error_code error_code;
  	for (const auto &dir_entry : std::filesystem::directory_iterator(OTTD2FS(path), error_code)) {
  		if (!dir_entry.is_regular_file()) continue;
+-- 
+2.56.0
+
+
+From 84e64e71e1e1a5681dbe0df89baa83da8771d31c Mon Sep 17 00:00:00 2001
+From: lfzimmermann <luca-zimmermann@kagenao.de>
+Date: Mon, 28 Dec 2026 01:15:35 +0900
+Subject: [PATCH 3/3] Use native SceCtrl/SceTouch polling on Vita, draw
+ fallback bootstrap cursor, default to Direct touch
+
+---
+ src/bootstrap_gui.cpp    |  13 +++
+ src/controller.cpp       | 175 +++++++++++++++++++++++++++++++++++++--
+ src/controller.h         |  17 +++-
+ src/gfx.cpp              |  49 +++++++++--
+ src/tests/controller.cpp |   8 +-
+ src/video/sdl3_v.cpp     |  13 ++-
+ 6 files changed, 255 insertions(+), 20 deletions(-)
+
+diff --git a/src/bootstrap_gui.cpp b/src/bootstrap_gui.cpp
+index 2099588..ae73434 100644
+--- a/src/bootstrap_gui.cpp
++++ b/src/bootstrap_gui.cpp
+@@ -259,6 +259,19 @@ public:
+ 		}
+ 	}
+ 
++	EventState OnKeyPress([[maybe_unused]] char32_t key, uint16_t keycode) override
++	{
++		if (keycode == WKC_RETURN || keycode == WKC_NUM_ENTER || keycode == WKC_SPACE) {
++			_network_content_client.Connect();
++			return EventState::Handled;
++		}
++		if (keycode == WKC_ESC) {
++			_exit_game = true;
++			return EventState::Handled;
++		}
++		return EventState::NotHandled;
++	}
++
+ 	void OnConnect(bool success) override
+ 	{
+ 		if (!success) {
+diff --git a/src/controller.cpp b/src/controller.cpp
+index 46ff867..52a7ea0 100644
+--- a/src/controller.cpp
++++ b/src/controller.cpp
+@@ -36,6 +36,12 @@
+ #	include <SDL3/SDL.h>
+ #endif
+ 
++#ifdef __vita__
++#	include <psp2/ctrl.h>
++#	include <psp2/kernel/processmgr.h>
++#	include <psp2/touch.h>
++#endif
++
+ #include <cmath>
+ 
+ #include "safeguards.h"
+@@ -358,7 +364,7 @@ void ControllerConfig::ResetToDefaults()
+ 	this->invert_left_y = false;
+ 	this->invert_right_y = false;
+ 
+-	this->front_touch_mode = FrontTouchMode::Touchpad;
++	this->front_touch_mode = FrontTouchMode::Direct;
+ 	this->front_touch_sensitivity = 120;
+ 	this->front_touch_tap_click = true;
+ 	this->front_touch_two_finger_right_click = true;
+@@ -525,7 +531,31 @@ void ControllerManager::CloseAllGamepads()
+ void ControllerManager::Initialize()
+ {
+ 	this->ReleaseAllHeldStates();
+-#ifdef WITH_SDL3
++#ifdef __vita__
++	sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
++	this->vita_ctrl_inited = true;
++	this->vita_prev_buttons = 0;
++
++	sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
++	sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
++	SceTouchPanelInfo info{};
++	if (sceTouchGetPanelInfo(SCE_TOUCH_PORT_FRONT, &info) >= 0 && info.maxAaX > info.minAaX && info.maxAaY > info.minAaY) {
++		this->vita_front_min_x = info.minAaX;
++		this->vita_front_max_x = info.maxAaX;
++		this->vita_front_min_y = info.minAaY;
++		this->vita_front_max_y = info.maxAaY;
++	}
++	if (sceTouchGetPanelInfo(SCE_TOUCH_PORT_BACK, &info) >= 0 && info.maxAaX > info.minAaX && info.maxAaY > info.minAaY) {
++		this->vita_back_min_x = info.minAaX;
++		this->vita_back_max_x = info.maxAaX;
++		this->vita_back_min_y = info.minAaY;
++		this->vita_back_max_y = info.maxAaY;
++	}
++	this->vita_touch_inited = true;
++	Debug(Facility::Driver, Severity::Error, "Vita input initialized: front=({}..{}, {}..{}), back=({}..{}, {}..{})",
++		this->vita_front_min_x, this->vita_front_max_x, this->vita_front_min_y, this->vita_front_max_y,
++		this->vita_back_min_x, this->vita_back_max_x, this->vita_back_min_y, this->vita_back_max_y);
++#elif defined(WITH_SDL3)
+ 	if (!SDL_WasInit(SDL_INIT_GAMEPAD)) {
+ 		if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+ 			Debug(Facility::Driver, Severity::Warning, "SDL3: Failed to initialize gamepad subsystem: {}", SDL_GetError());
+@@ -541,7 +571,10 @@ void ControllerManager::Shutdown()
+ {
+ 	this->CancelCapture();
+ 	this->ReleaseAllHeldStates();
+-#ifdef WITH_SDL3
++#ifdef __vita__
++	this->vita_ctrl_inited = false;
++	this->vita_touch_inited = false;
++#elif defined(WITH_SDL3)
+ 	this->CloseAllGamepads();
+ 	if (SDL_WasInit(SDL_INIT_GAMEPAD)) {
+ 		SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+@@ -1015,10 +1048,10 @@ void ControllerManager::OnFrontFingerUp(uint64_t finger_id, float nx, float ny,
+ 		return;
+ 	}
+ 
+-	if (this->front_fingers.empty() && this->config.front_touch_tap_click && duration <= 280 && lifted.total_travel < 0.025f) {
++	if (this->front_fingers.empty() && this->config.front_touch_tap_click && duration <= 400 && lifted.total_travel < 0.04f) {
+ 		this->last_front_tap_ms = now_ms;
+-		this->last_front_tap_x = nx;
+-		this->last_front_tap_y = ny;
++		this->last_front_tap_x = lifted.x;
++		this->last_front_tap_y = lifted.y;
+ 		this->ScheduleSyntheticClick(false);
+ 	}
+ }
+@@ -1133,9 +1166,136 @@ void ControllerManager::OnRearFingerUp(uint64_t finger_id, float, float, uint64_
+ 	}
+ }
+ 
++#ifdef __vita__
++void ControllerManager::PollVitaInput()
++{
++	/* Poll native PS Vita buttons and dual analog sticks via SceCtrl. */
++	if (this->vita_ctrl_inited) {
++		SceCtrlData pad{};
++		if (sceCtrlPeekBufferPositive(0, &pad, 1) >= 0) {
++			if ((pad.buttons & SCE_CTRL_INTERCEPTED) != 0) {
++				/* System overlay / IME dialog owns input; release held states cleanly. */
++				if (this->vita_prev_buttons != 0) {
++					this->vita_prev_buttons = 0;
++					this->ReleaseAllHeldStates();
++				}
++			} else {
++				static constexpr std::pair<uint32_t, ControllerButton> vita_btn_map[] = {
++					{ SCE_CTRL_CROSS,    ControllerButton::Cross },
++					{ SCE_CTRL_CIRCLE,   ControllerButton::Circle },
++					{ SCE_CTRL_SQUARE,   ControllerButton::Square },
++					{ SCE_CTRL_TRIANGLE, ControllerButton::Triangle },
++					{ SCE_CTRL_LTRIGGER, ControllerButton::L1 },
++					{ SCE_CTRL_RTRIGGER, ControllerButton::R1 },
++					{ SCE_CTRL_UP,       ControllerButton::DpadUp },
++					{ SCE_CTRL_DOWN,     ControllerButton::DpadDown },
++					{ SCE_CTRL_LEFT,     ControllerButton::DpadLeft },
++					{ SCE_CTRL_RIGHT,    ControllerButton::DpadRight },
++					{ SCE_CTRL_START,    ControllerButton::Start },
++					{ SCE_CTRL_SELECT,   ControllerButton::Select },
++				};
++
++				uint32_t changed = pad.buttons ^ this->vita_prev_buttons;
++				if (changed != 0) {
++					if (!this->vita_logged_first_input) {
++						this->vita_logged_first_input = true;
++						Debug(Facility::Driver, Severity::Error, "Vita SceCtrl input active (buttons=0x{:08x})", pad.buttons);
++					}
++					for (const auto &[mask, btn] : vita_btn_map) {
++						if ((changed & mask) != 0) {
++							this->OnButtonStateChanged(btn, (pad.buttons & mask) != 0);
++						}
++					}
++					this->vita_prev_buttons = pad.buttons;
++				}
++
++				this->left_stick_x  = (static_cast<float>(pad.lx) - 128.0f) / 127.0f;
++				this->left_stick_y  = (static_cast<float>(pad.ly) - 128.0f) / 127.0f;
++				this->right_stick_x = (static_cast<float>(pad.rx) - 128.0f) / 127.0f;
++				this->right_stick_y = (static_cast<float>(pad.ry) - 128.0f) / 127.0f;
++			}
++		}
++	}
++
++	/* Poll native PS Vita front and rear touch panels via SceTouch. */
++	if (this->vita_touch_inited) {
++		uint64_t now_ms = sceKernelGetProcessTimeWide() / 1000ULL;
++
++		auto poll_panel = [&](SceTouchPortType port, bool is_rear, int16_t min_x, int16_t max_x, int16_t min_y, int16_t max_y) {
++			SceTouchData touch{};
++			if (sceTouchPeek(port, &touch, 1) < 0) return;
++
++			const auto &active_vec = is_rear ? this->rear_fingers : this->front_fingers;
++			std::vector<uint64_t> prev_ids;
++			prev_ids.reserve(active_vec.size());
++			for (const auto &f : active_vec) prev_ids.push_back(f.finger_id);
++
++			std::vector<uint64_t> seen_ids;
++			uint32_t count = std::min<uint32_t>(touch.reportNum, SCE_TOUCH_MAX_REPORT);
++			seen_ids.reserve(count);
++
++			float span_x = static_cast<float>(std::max<int>(1, max_x - min_x));
++			float span_y = static_cast<float>(std::max<int>(1, max_y - min_y));
++
++			for (uint32_t i = 0; i < count; ++i) {
++				uint64_t fid = touch.report[i].id;
++				seen_ids.push_back(fid);
++				float nx = Clamp((static_cast<float>(touch.report[i].x) - static_cast<float>(min_x)) / span_x, 0.0f, 1.0f);
++				float ny = Clamp((static_cast<float>(touch.report[i].y) - static_cast<float>(min_y)) / span_y, 0.0f, 1.0f);
++
++				bool existed = (std::find(prev_ids.begin(), prev_ids.end(), fid) != prev_ids.end());
++				if (!existed) {
++					if (is_rear) {
++						this->OnRearFingerDown(fid, nx, ny, now_ms);
++					} else {
++						this->OnFrontFingerDown(fid, nx, ny, now_ms);
++					}
++				} else {
++					if (is_rear) {
++						this->OnRearFingerMotion(fid, nx, ny, 0.0f, 0.0f, now_ms);
++					} else {
++						this->OnFrontFingerMotion(fid, nx, ny, 0.0f, 0.0f, now_ms);
++					}
++				}
++			}
++
++			for (uint64_t old_id : prev_ids) {
++				if (std::find(seen_ids.begin(), seen_ids.end(), old_id) == seen_ids.end()) {
++					if (is_rear) {
++						this->OnRearFingerUp(old_id, 0.0f, 0.0f, now_ms);
++					} else {
++						this->OnFrontFingerUp(old_id, 0.0f, 0.0f, now_ms);
++					}
++				}
++			}
++		};
++
++		poll_panel(SCE_TOUCH_PORT_FRONT, false, this->vita_front_min_x, this->vita_front_max_x, this->vita_front_min_y, this->vita_front_max_y);
++		poll_panel(SCE_TOUCH_PORT_BACK,  true,  this->vita_back_min_x,  this->vita_back_max_x,  this->vita_back_min_y,  this->vita_back_max_y);
++	}
++}
++#endif /* __vita__ */
++
+ #ifdef WITH_SDL3
+ bool ControllerManager::HandleSdlEvent(const SDL_Event &ev)
+ {
++#ifdef __vita__
++	/* Native SceCtrl/SceTouch polling handles PS Vita gamepad & touch directly in PollVitaInput(). */
++	switch (ev.type) {
++		case SDL_EVENT_GAMEPAD_ADDED:
++		case SDL_EVENT_GAMEPAD_REMOVED:
++		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
++		case SDL_EVENT_GAMEPAD_BUTTON_UP:
++		case SDL_EVENT_GAMEPAD_AXIS_MOTION:
++		case SDL_EVENT_FINGER_DOWN:
++		case SDL_EVENT_FINGER_MOTION:
++		case SDL_EVENT_FINGER_UP:
++		case SDL_EVENT_FINGER_CANCELED:
++			return true;
++		default:
++			return false;
++	}
++#endif
+ 	switch (ev.type) {
+ 		case SDL_EVENT_GAMEPAD_ADDED: {
+ 			SDL_Gamepad *gp = SDL_OpenGamepad(ev.gdevice.which);
+@@ -1233,6 +1393,9 @@ bool ControllerManager::HandleSdlEvent(const SDL_Event &ev)
+ 
+ void ControllerManager::Tick(float delta_seconds)
+ {
++#ifdef __vita__
++	this->PollVitaInput();
++#endif
+ 	float dt = Clamp(delta_seconds, 0.0f, 0.1f);
+ 
+ 	/* Advance synthetic tap click pulses. */
+diff --git a/src/controller.h b/src/controller.h
+index e4fb652..c0e9d44 100644
+--- a/src/controller.h
++++ b/src/controller.h
+@@ -128,7 +128,7 @@ struct ControllerConfig {
+ 	bool invert_left_y = false;
+ 	bool invert_right_y = false;
+ 
+-	FrontTouchMode front_touch_mode = FrontTouchMode::Touchpad;
++	FrontTouchMode front_touch_mode = FrontTouchMode::Direct;
+ 	uint8_t front_touch_sensitivity = 120; ///< 50..250 (%)
+ 	bool front_touch_tap_click = true;
+ 	bool front_touch_two_finger_right_click = true;
+@@ -245,6 +245,21 @@ private:
+ 	void UpdateRearZoneButtons();
+ 	void OpenConnectedGamepads();
+ 	void CloseAllGamepads();
++#ifdef __vita__
++	void PollVitaInput();
++	bool vita_ctrl_inited = false;
++	bool vita_touch_inited = false;
++	int16_t vita_front_min_x = 0;
++	int16_t vita_front_max_x = 1919;
++	int16_t vita_front_min_y = 0;
++	int16_t vita_front_max_y = 1087;
++	int16_t vita_back_min_x = 0;
++	int16_t vita_back_max_x = 1919;
++	int16_t vita_back_min_y = 108;
++	int16_t vita_back_max_y = 889;
++	uint32_t vita_prev_buttons = 0;
++	bool vita_logged_first_input = false;
++#endif
+ 
+ 	ControllerConfig config{};
+ 
+diff --git a/src/gfx.cpp b/src/gfx.cpp
+index 0c1f143..e33f993 100644
+--- a/src/gfx.cpp
++++ b/src/gfx.cpp
+@@ -1368,8 +1368,11 @@ void DrawMouseCursor()
+ 	}
+ 
+ 	/* Determine visible area */
+-	int left = _cursor.pos.x + _cursor.total_offs.x;
+-	int width = _cursor.total_size.x;
++	bool fallback_cursor = _cursor.sprites.empty();
++	static constexpr int FALLBACK_CURSOR_W = 14;
++	static constexpr int FALLBACK_CURSOR_H = 14;
++	int left = fallback_cursor ? _cursor.pos.x : (_cursor.pos.x + _cursor.total_offs.x);
++	int width = fallback_cursor ? FALLBACK_CURSOR_W : _cursor.total_size.x;
+ 	if (left < 0) {
+ 		width += left;
+ 		left = 0;
+@@ -1379,8 +1382,8 @@ void DrawMouseCursor()
+ 	}
+ 	if (width <= 0) return;
+ 
+-	int top = _cursor.pos.y + _cursor.total_offs.y;
+-	int height = _cursor.total_size.y;
++	int top = fallback_cursor ? _cursor.pos.y : (_cursor.pos.y + _cursor.total_offs.y);
++	int height = fallback_cursor ? FALLBACK_CURSOR_H : _cursor.total_size.y;
+ 	if (top < 0) {
+ 		height += top;
+ 		top = 0;
+@@ -1402,8 +1405,42 @@ void DrawMouseCursor()
+ 
+ 	/* Draw cursor on screen */
+ 	_cur_dpi = &_screen;
+-	for (const auto &cs : _cursor.sprites) {
+-		DrawSprite(cs.image.sprite, cs.image.pal, _cursor.pos.x + cs.pos.x, _cursor.pos.y + cs.pos.y);
++	if (fallback_cursor) {
++		/* Visible software arrow cursor used during Bootstrap (before sprites are loaded). */
++		static constexpr const char *ARROW_BMP[FALLBACK_CURSOR_H] = {
++			"X.............",
++			"XX............",
++			"XOX...........",
++			"XOOX..........",
++			"XOOOX.........",
++			"XOOOOX........",
++			"XOOOOOX.......",
++			"XOOOOOOX......",
++			"XOOOOOOOX.....",
++			"XOOOOXXXXX....",
++			"XOOXOOX.......",
++			"XOX.XOOX......",
++			"XX...XOOX.....",
++			"......XX......",
++		};
++		for (int py = 0; py < FALLBACK_CURSOR_H; ++py) {
++			int sy = _cursor.pos.y + py;
++			if (sy < 0 || sy >= _screen.height) continue;
++			for (int px = 0; px < FALLBACK_CURSOR_W; ++px) {
++				int sx = _cursor.pos.x + px;
++				if (sx < 0 || sx >= _screen.width) continue;
++				char ch = ARROW_BMP[py][px];
++				if (ch == 'X') {
++					blitter->SetPixel(_screen.dst_ptr, sx, sy, PC_BLACK);
++				} else if (ch == 'O') {
++					blitter->SetPixel(_screen.dst_ptr, sx, sy, PC_WHITE);
++				}
++			}
++		}
++	} else {
++		for (const auto &cs : _cursor.sprites) {
++			DrawSprite(cs.image.sprite, cs.image.pal, _cursor.pos.x + cs.pos.x, _cursor.pos.y + cs.pos.y);
++		}
+ 	}
+ 
+ 	VideoDriver::GetInstance()->MakeDirty(_cursor.draw_pos.x, _cursor.draw_pos.y, _cursor.draw_size.x, _cursor.draw_size.y);
+diff --git a/src/tests/controller.cpp b/src/tests/controller.cpp
+index c7858bc..62909b0 100644
+--- a/src/tests/controller.cpp
++++ b/src/tests/controller.cpp
+@@ -28,8 +28,8 @@ TEST_CASE("ControllerConfig defaults keep rear touchpad unbound")
+ 	CHECK(cfg.left_stick_mode == StickMode::MoveCursor);
+ 	CHECK(cfg.right_stick_mode == StickMode::PanMap);
+ 
+-	/* Front touchscreen enabled in Touchpad mode */
+-	CHECK(cfg.front_touch_mode == FrontTouchMode::Touchpad);
++	/* Front touchscreen enabled in Direct touch mode */
++	CHECK(cfg.front_touch_mode == FrontTouchMode::Direct);
+ 
+ 	/* Rear touchpad MUST be disabled and all 4 rear zones unbound by default */
+ 	CHECK(cfg.rear_touch_mode == RearTouchMode::Disabled);
+@@ -55,7 +55,7 @@ TEST_CASE("ControllerConfig INI save and load round-trip")
+ 	orig.deadzone_percent = 25;
+ 	orig.invert_left_y = true;
+ 	orig.invert_right_y = true;
+-	orig.front_touch_mode = FrontTouchMode::Direct;
++	orig.front_touch_mode = FrontTouchMode::Touchpad;
+ 	orig.front_touch_sensitivity = 180;
+ 	orig.front_touch_tap_click = false;
+ 	orig.front_touch_two_finger_right_click = false;
+@@ -82,7 +82,7 @@ TEST_CASE("ControllerConfig INI save and load round-trip")
+ 	CHECK(loaded.deadzone_percent == 25);
+ 	CHECK(loaded.invert_left_y == true);
+ 	CHECK(loaded.invert_right_y == true);
+-	CHECK(loaded.front_touch_mode == FrontTouchMode::Direct);
++	CHECK(loaded.front_touch_mode == FrontTouchMode::Touchpad);
+ 	CHECK(loaded.front_touch_sensitivity == 180);
+ 	CHECK(loaded.front_touch_tap_click == false);
+ 	CHECK(loaded.front_touch_two_finger_right_click == false);
+diff --git a/src/video/sdl3_v.cpp b/src/video/sdl3_v.cpp
+index d3e0646..87df60a 100644
+--- a/src/video/sdl3_v.cpp
++++ b/src/video/sdl3_v.cpp
+@@ -655,10 +655,11 @@ static std::optional<std::string_view> InitializeSDL()
+ 	SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+ 	SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+ #ifdef __vita__
+-	/* Lock PlayStation Vita PCH-1000 OLED native 960x544 output and enable both touch panels for SDL events. */
++	/* Lock PlayStation Vita PCH-1000 OLED native 960x544 output.
++	 * Front and rear touch panels are polled directly via SceTouch inside ControllerManager. */
+ 	SDL_SetHint(SDL_HINT_VITA_RESOLUTION, "544");
+-	SDL_SetHint(SDL_HINT_VITA_ENABLE_FRONT_TOUCH, "1");
+-	SDL_SetHint(SDL_HINT_VITA_ENABLE_BACK_TOUCH, "1");
++	SDL_SetHint(SDL_HINT_VITA_ENABLE_FRONT_TOUCH, "0");
++	SDL_SetHint(SDL_HINT_VITA_ENABLE_BACK_TOUCH, "0");
+ #endif
+ 
+ 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) return SDL_GetError();
+@@ -724,6 +725,12 @@ std::optional<std::string_view> VideoDriver_SDL_Base::Start(const StringList &pa
+ 
+ 	ControllerManager::Get().Initialize();
+ 	this->last_input_tick = std::chrono::steady_clock::now();
++#ifdef __vita__
++	/* Center cursor on 960x544 OLED screen at startup so it is immediately visible. */
++	_cursor.in_window = true;
++	_cursor.pos = { _screen.width / 2, _screen.height / 2 };
++	_cursor.dirty = true;
++#endif
+ 
+ #ifdef __EMSCRIPTEN__
+ 	this->is_game_threaded = false;
 -- 
 2.56.0
 

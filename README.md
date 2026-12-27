@@ -34,7 +34,7 @@ openttdvita/
   - Accessible from the **Main Menu -> Controls** and **In-Game Toolbar -> Settings -> Controls...**
   - **Buttons tab**: Remap any physical Vita button (`Cross`, `Circle`, `Square`, `Triangle`, `L`, `R`, `D-Pad`, `Start`, `Select`, plus external `L2`/`R2`/`L3`/`R3`) to 30+ OpenTTD actions, with interactive **Press Button to Select** detection and live input monitor.
   - **Sticks tab**: Configure Left & Right analog stick modes (`Move Cursor`, `Pan Map`, `Zoom / Scroll`, `Disabled`), cursor speed, map pan speed, radial deadzone, and Y-axis inversion.
-  - **Front Touch tab**: Choose between **Touchpad (Indirect Cursor)** (default), **Direct Touch (Absolute)**, or **Disabled**, with sensitivity slider and gesture toggles (tap-to-click, 2-finger right-click, 2-finger pinch-to-zoom).
+  - **Front Touch tab**: Choose between **Direct Touch (Absolute)** (default), **Touchpad (Indirect Cursor)**, or **Disabled**, with sensitivity slider and gesture toggles (tap-to-click, 2-finger right-click, 2-finger pinch-to-zoom).
   - **Rear Touch tab**: **Disabled / Unbound by default** so resting fingers on the back of the Vita never trigger accidental input. Optionally enable **4-Zone Virtual Buttons** (`Top-Left / L2`, `Top-Right / R2`, `Bottom-Left / L3`, `Bottom-Right / R3`, each individually remappable), **Touchpad (Cursor)**, or **Pan Map**.
   - Saved automatically to `ux0:data/OpenTTD/controller.cfg`.
 - **PS Vita System Integration**:
@@ -58,7 +58,7 @@ openttdvita/
 | R Trigger | Hold Ctrl Modifier (shared orders / auto-signals / join stations) |
 | Start | Pause / Unpause |
 | Select | Escape / Cancel Tool |
-| Front Touchscreen | Touchpad Mode (1-finger move, tap = left click, 2-finger tap = right click, 2-finger drag = drag, pinch = zoom) |
+| Front Touchscreen | Direct Touch Mode (tap/drag directly, 2-finger drag = pan map, 2-finger tap = right click; switchable to Touchpad mode in-game) |
 | Rear Touchpad | **Disabled (Unbound by default)** |
 
 ## Building from Source
