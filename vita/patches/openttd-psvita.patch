@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 715e4de..fc34013 100644
+index 715e4de..30fe009 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -18,6 +18,11 @@ if(NOT CMAKE_BUILD_TYPE)
@@ -68,7 +68,7 @@ index 715e4de..fc34013 100644
  set_target_properties(openttd PROPERTIES OUTPUT_NAME "${BINARY_NAME}")
  # All other files are added via target_sources()
  
-@@ -288,19 +300,33 @@ target_link_libraries(openttd
+@@ -288,19 +300,37 @@ target_link_libraries(openttd
      openttd::basesets
  )
  
@@ -88,7 +88,11 @@ index 715e4de..fc34013 100644
 -include(Catch)
 -catch_discover_tests(openttd_test)
 +if(VITA)
++    # GCC libstdc++'s __gthread_active_p() tests weak symbol pthread_cancel.
++    # Force-link pthread_cancel from static libpthread.a so std::thread works.
++    target_link_options(openttd PRIVATE -Wl,-u,pthread_cancel)
 +    target_link_libraries(openttd_lib
++        pthread
 +        SceNet_stub
 +        SceNetCtl_stub
 +        ScePower_stub
@@ -108,7 +112,7 @@ index 715e4de..fc34013 100644
      set_target_properties(openttd PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE True)
      set_target_properties(openttd PROPERTIES INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL True)
      set_target_properties(openttd PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO True)
-@@ -315,7 +341,9 @@ link_package(LZO)
+@@ -315,7 +345,9 @@ link_package(LZO)
  
  if(NOT WIN32 AND NOT EMSCRIPTEN)
      link_package(CURL ENCOURAGED)
@@ -119,7 +123,7 @@ index 715e4de..fc34013 100644
  endif()
  
  if(NOT EMSCRIPTEN)
-@@ -345,6 +373,12 @@ if(NOT OPTION_DEDICATED)
+@@ -345,6 +377,12 @@ if(NOT OPTION_DEDICATED)
      endif()
  endif()
  
@@ -132,7 +136,7 @@ index 715e4de..fc34013 100644
  include(3rdparty/llvm/CheckAtomic)
  
  if(APPLE)
-@@ -465,7 +499,13 @@ endif()
+@@ -465,7 +503,13 @@ endif()
  
  enable_testing()
  
