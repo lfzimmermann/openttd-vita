@@ -3353,7 +3353,7 @@ index 3a5a2ed..e14540d 100644
  static void NetworkFindBroadcastIPsInternal(NetworkAddressList *broadcast)
  {
 diff --git a/src/network/core/http_curl.cpp b/src/network/core/http_curl.cpp
-index 567c52f..afb53f9 100644
+index 567c52f..5d09251 100644
 --- a/src/network/core/http_curl.cpp
 +++ b/src/network/core/http_curl.cpp
 @@ -10,6 +10,7 @@
@@ -3407,17 +3407,20 @@ index 567c52f..afb53f9 100644
  static std::vector<HTTPThreadSafeCallback *> _http_callbacks; ///< Callback for the current requests.
  static std::vector<HTTPThreadSafeCallback *> _new_http_callbacks; ///< Callbacks for the request that should be started.
  static std::mutex _http_callback_mutex; ///< Mutex to prevent concurrent access to #_http_callbacks.
-@@ -140,6 +168,9 @@ void HttpThread()
+@@ -140,6 +168,12 @@ void HttpThread()
  {
  	CURL *curl = curl_easy_init();
  	assert(curl != nullptr);
 +#if defined(UNIX)
 +	std::string active_ca_file = _http_ca_file;
 +#endif /* UNIX */
++#if defined(__vita__)
++	Debug(Facility::Net, Severity::Notice, "HttpThread started (CA='{}')", active_ca_file.empty() ? "none" : active_ca_file);
++#endif /* __vita__ */
  
  	for (;;) {
  		std::unique_lock<std::mutex> lock(_http_mutex);
-@@ -172,9 +203,12 @@ void HttpThread()
+@@ -172,9 +206,15 @@ void HttpThread()
  
  		/* Ensure we validate the certificate and hostname of the server. */
  #if defined(UNIX)
@@ -3427,12 +3430,20 @@ index 567c52f..afb53f9 100644
  #endif /* UNIX */
 +#if defined(__vita__)
 +		CurlSetOption(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
++		CurlSetOption(curl, CURLOPT_NOSIGNAL, 1L);
++		CurlSetOption(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
++		CurlSetOption(curl, CURLOPT_LOW_SPEED_TIME, 30L);
 +#endif /* __vita__ */
  		CurlSetOption(curl, CURLOPT_SSL_VERIFYHOST, 2);
  		CurlSetOption(curl, CURLOPT_SSL_VERIFYPEER, true);
  
-@@ -230,6 +264,18 @@ void HttpThread()
+@@ -228,8 +268,27 @@ void HttpThread()
+ 		CurlSetOption(curl, CURLOPT_XFERINFODATA, &request->callback);
+ 
  		/* Perform the request. */
++#if defined(__vita__)
++		Debug(Facility::Net, Severity::Notice, "HTTP request starting: {} (POST={} bytes)", request->uri, request->data.size());
++#endif /* __vita__ */
  		CURLcode res = curl_easy_perform(curl);
  
 +#if defined(__vita__)
@@ -3445,12 +3456,16 @@ index 567c52f..afb53f9 100644
 +			CurlSetOption(curl, CURLOPT_CAINFO, active_ca_file.c_str());
 +			res = curl_easy_perform(curl);
 +		}
++		long vita_status = 0;
++		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &vita_status);
++		Debug(Facility::Net, Severity::Notice, "HTTP request finished: {} -> res={} ({}) status={}",
++			request->uri, static_cast<int>(res), curl_easy_strerror(res), vita_status);
 +#endif /* __vita__ */
 +
  		curl_slist_free_all(headers);
  
  		if (res == CURLE_OK) {
-@@ -262,7 +308,7 @@ void NetworkHTTPInitialize()
+@@ -262,7 +321,7 @@ void NetworkHTTPInitialize()
  	 * a bundle or a folder, in a wide range of different locations.
  	 * Try to find what location is used by this OS. */
  	for (auto &ca_file : _certificate_files) {
@@ -3758,10 +3773,10 @@ index 044a9b8..5830786 100644
 +}
 +#endif /* __vita__ */
 diff --git a/src/os/unix/unix_main.cpp b/src/os/unix/unix_main.cpp
-index 93b57fa..38d8854 100644
+index 93b57fa..c027ad6 100644
 --- a/src/os/unix/unix_main.cpp
 +++ b/src/os/unix/unix_main.cpp
-@@ -11,27 +11,107 @@
+@@ -11,27 +11,109 @@
  #include "../../openttd.h"
  #include "../../crashlog.h"
  #include "../../core/random_func.hpp"
@@ -3781,9 +3796,11 @@ index 93b57fa..38d8854 100644
 +#include <cstdio>
 +#include <vector>
 +
-+/* Reserve 160 MiB newlib heap and 4 MiB main-thread stack (paired with ATTRIBUTE2=12 extra RAM). */
++/* Reserve 160 MiB newlib heap, 4 MiB main-thread stack, and 1 MiB default pthread stack
++ * (VitaSDK defaults pthreads to 32 KiB, which overflows in OpenSSL/libcurl and game threads). */
 +unsigned int _newlib_heap_size_user = 160 * 1024 * 1024;
 +unsigned int sceUserMainThreadStackSize = 4 * 1024 * 1024;
++unsigned int _pthread_stack_default_user = 1024 * 1024;
 +#endif
 +
  #include "../../safeguards.h"
