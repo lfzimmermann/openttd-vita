@@ -14,6 +14,7 @@ vita_create_self(eboot.bin openttd)
 # We invoke vita-pack-vpk after all build targets (openttd, basesets, languages) complete
 # so dynamically generated lang/*.lng and baseset/* directories are bundled inside app0:.
 set(VITA_ASSETS_DIR "${CMAKE_CURRENT_LIST_DIR}/sce_sys")
+set(VITA_CA_BUNDLE "${CMAKE_CURRENT_LIST_DIR}/certs/cacert.pem")
 set(VITA_PARAM_SFO "${CMAKE_BINARY_DIR}/param.sfo")
 set(VITA_VPK_OUTPUT "${CMAKE_BINARY_DIR}/openttd.vpk")
 
@@ -34,6 +35,7 @@ add_custom_command(
         -a "${VITA_ASSETS_DIR}/livearea/contents/bg.png=sce_sys/livearea/contents/bg.png"
         -a "${VITA_ASSETS_DIR}/livearea/contents/startup.png=sce_sys/livearea/contents/startup.png"
         -a "${VITA_ASSETS_DIR}/livearea/contents/template.xml=sce_sys/livearea/contents/template.xml"
+        -a "${VITA_CA_BUNDLE}=cacert.pem"
         -a "${CMAKE_BINARY_DIR}/lang=lang"
         -a "${CMAKE_BINARY_DIR}/baseset=baseset"
         -a "${CMAKE_SOURCE_DIR}/bin/ai=ai"
@@ -52,6 +54,7 @@ add_custom_command(
         "${VITA_ASSETS_DIR}/livearea/contents/bg.png"
         "${VITA_ASSETS_DIR}/livearea/contents/startup.png"
         "${VITA_ASSETS_DIR}/livearea/contents/template.xml"
+        "${VITA_CA_BUNDLE}"
     COMMENT "Packaging PlayStation Vita VPK: openttd.vpk"
     VERBATIM
 )
