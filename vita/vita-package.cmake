@@ -3,7 +3,7 @@ include("${VITASDK}/share/vita.cmake")
 
 set(VITA_APP_NAME "OpenTTD")
 set(VITA_TITLEID "OTTD00001")
-set(VITA_VERSION "17.00")
+set(VITA_VERSION "16.00")
 
 # Set title/app metadata in param.sfo (PS Vita OLED 960x544, +109 MiB extended memory via ATTRIBUTE2=12)
 set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d PARENTAL_LEVEL=1 -d ATTRIBUTE2=12")
