@@ -249,7 +249,7 @@ index cbfb466..3c3fe05 100644
  string(SUBSTRING "${REV_ISODATE}" 0 4 REV_YEAR)
  string(SUBSTRING "${REV_ISODATE}" 4 4 REV_DATE)
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 6005a8c..9b2901d 100644
+index 6005a8c..09e8cf1 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -24,7 +24,9 @@ add_subdirectory(saveload)
@@ -263,12 +263,14 @@ index 6005a8c..9b2901d 100644
  add_subdirectory(timer)
  add_subdirectory(video)
  add_subdirectory(widgets)
-@@ -132,6 +134,11 @@ add_files(
+@@ -132,6 +134,13 @@ add_files(
      console_gui.h
      console_internal.h
      console_type.h
 +    controller.cpp
 +    controller.h
++    vita_render_pool.cpp
++    vita_render_pool.h
 +    controller_gui.cpp
 +    radial_menu.h
 +    radial_menu_gui.cpp
@@ -276,38 +278,402 @@ index 6005a8c..9b2901d 100644
      cpu.h
      crashlog.cpp
 diff --git a/src/blitter/32bpp_anim.cpp b/src/blitter/32bpp_anim.cpp
-index 9fb5e89..0eb0e40 100644
+index 9fb5e89..762350a 100644
 --- a/src/blitter/32bpp_anim.cpp
 +++ b/src/blitter/32bpp_anim.cpp
-@@ -497,27 +497,63 @@ void Blitter_32bppAnim::PaletteAnimate(const Palette &palette)
- 	const uint16_t *anim = this->anim_buf;
- 	Colour *dst = (Colour *)_screen.dst_ptr;
+@@ -10,13 +10,77 @@
+ #include "../stdafx.h"
+ #include "../video/video_driver.hpp"
+ #include "../palette_func.h"
++#include "../vita_render_pool.h"
+ #include "32bpp_anim.hpp"
+ #include "common.hpp"
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++#include <arm_neon.h>
++#endif
  
+ #include "../table/sprites.h"
+ 
+ #include "../safeguards.h"
+ 
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++static inline bool NeonAnyLaneNonZeroU16x4(uint16x4_t v)
++{
++	return vget_lane_u64(vreinterpret_u64_u16(v), 0) != 0;
++}
++
++static inline bool NeonAnyAnimU16x8(uint16x8_t v_anim)
++{
++	uint16x8_t lo = vandq_u16(v_anim, vdupq_n_u16(0x00FF));
++	uint16x8_t ge = vcgeq_u16(lo, vdupq_n_u16(PALETTE_ANIM_START));
++	uint64x2_t ge64 = vreinterpretq_u64_u16(ge);
++	return vget_lane_u64(vorr_u64(vget_low_u64(ge64), vget_high_u64(ge64)), 0) != 0;
++}
++
++static inline void NeonDarken34_4Pixels(Colour *dst)
++{
++	uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t *>(dst));
++	uint16x8_t lo = vmulq_n_u16(vmovl_u8(vget_low_u8(v)), 3);
++	uint16x8_t hi = vmulq_n_u16(vmovl_u8(vget_high_u8(v)), 3);
++	uint8x16_t res = vcombine_u8(vshrn_n_u16(lo, 2), vshrn_n_u16(hi, 2));
++	uint32x4_t out = vorrq_u32(vreinterpretq_u32_u8(res), vdupq_n_u32(0xFF000000u));
++	vst1q_u32(reinterpret_cast<uint32_t *>(dst), out);
++}
++
++static inline void NeonMakeTransparent154_4Pixels(Colour *dst)
++{
++	uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t *>(dst));
++	uint8x8_t factor = vdup_n_u8(154);
++	uint16x8_t lo = vmull_u8(vget_low_u8(v), factor);
++	uint16x8_t hi = vmull_u8(vget_high_u8(v), factor);
++	uint8x16_t res = vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
++	uint32x4_t out = vorrq_u32(vreinterpretq_u32_u8(res), vdupq_n_u32(0xFF000000u));
++	vst1q_u32(reinterpret_cast<uint32_t *>(dst), out);
++}
++
++static inline void NeonComposeRGBA_4Pixels(const Colour *src, Colour *dst)
++{
++	uint32x4_t s32 = vld1q_u32(reinterpret_cast<const uint32_t *>(src));
++	uint32x4_t d32 = vld1q_u32(reinterpret_cast<const uint32_t *>(dst));
++	uint32x4_t a_byte = vshrq_n_u32(s32, 24);
++	uint32x4_t a32 = vmulq_n_u32(a_byte, 0x01010101u);
++
++	uint8x16_t s8 = vreinterpretq_u8_u32(s32);
++	uint8x16_t d8 = vreinterpretq_u8_u32(d32);
++	uint8x16_t a8 = vreinterpretq_u8_u32(a32);
++
++	uint16x8_t a_lo = vmovl_u8(vget_low_u8(a8));
++	uint16x8_t a_hi = vmovl_u8(vget_high_u8(a8));
++	uint16x8_t inv_a_lo = vsubq_u16(vdupq_n_u16(256), a_lo);
++	uint16x8_t inv_a_hi = vsubq_u16(vdupq_n_u16(256), a_hi);
++
++	uint16x8_t res_lo = vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(s8)), a_lo), vmovl_u8(vget_low_u8(d8)), inv_a_lo);
++	uint16x8_t res_hi = vmlaq_u16(vmulq_u16(vmovl_u8(vget_high_u8(s8)), a_hi), vmovl_u8(vget_high_u8(d8)), inv_a_hi);
++
++	uint8x16_t out8 = vcombine_u8(vshrn_n_u16(res_lo, 8), vshrn_n_u16(res_hi, 8));
++	uint32x4_t out32 = vorrq_u32(vreinterpretq_u32_u8(out8), vdupq_n_u32(0xFF000000u));
++	vst1q_u32(reinterpret_cast<uint32_t *>(dst), out32);
++}
++#endif
++
+ /** Instantiation of the 32bpp with animation blitter factory. */
+ static FBlitter_32bppAnim iFBlitter_32bppAnim;
+ 
+@@ -100,6 +164,39 @@ inline void Blitter_32bppAnim::Draw(const Blitter::BlitterParams *bp, ZoomLevel
+ 			switch (mode) {
+ 				case BlitterMode::ColourRemap:
+ 					if (src_px->a == 255) {
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++						const uint16x4_t v_zero = vdup_n_u16(0);
++						while (n >= 4) {
++							uint16x4_t vn = vld1_u16(src_n);
++							if (!NeonAnyLaneNonZeroU16x4(vn)) {
++								vst1q_u32(reinterpret_cast<uint32_t *>(dst), vld1q_u32(reinterpret_cast<const uint32_t *>(src_px)));
++								vst1_u16(anim, v_zero);
++								dst += 4;
++								anim += 4;
++								src_px += 4;
++								src_n += 4;
++								n -= 4;
++								continue;
++							}
++							for (int k = 0; k < 4; ++k) {
++								uint m = *src_n;
++								if (m == 0) {
++									*dst = src_px->data;
++									*anim = 0;
++								} else {
++									uint r = remap[GB(m, 0, 8)];
++									*anim = r | (m & 0xFF00);
++									if (r != 0) *dst = AdjustBrightness(this->LookupColourInPalette(r), GB(m, 8, 8));
++								}
++								anim++;
++								dst++;
++								src_px++;
++								src_n++;
++							}
++							n -= 4;
++						}
++						if (n == 0) break;
++#endif
+ 						do {
+ 							uint m = *src_n;
+ 							/* In case the m-channel is zero, do not remap this pixel in any way */
+@@ -177,6 +274,22 @@ inline void Blitter_32bppAnim::Draw(const Blitter::BlitterParams *bp, ZoomLevel
+ 
+ 
+ 				case BlitterMode::BlackRemap:
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++					if (n >= 4) {
++						const uint32x4_t v_black = vdupq_n_u32(Colour(0, 0, 0).data);
++						const uint16x4_t v_zero = vdup_n_u16(0);
++						do {
++							vst1q_u32(reinterpret_cast<uint32_t *>(dst), v_black);
++							vst1_u16(anim, v_zero);
++							dst += 4;
++							anim += 4;
++							src_px += 4;
++							src_n += 4;
++							n -= 4;
++						} while (n >= 4);
++						if (n == 0) break;
++					}
++#endif
+ 					do {
+ 						*dst++ = Colour(0, 0, 0);
+ 						*anim++ = 0;
+@@ -190,6 +303,19 @@ inline void Blitter_32bppAnim::Draw(const Blitter::BlitterParams *bp, ZoomLevel
+ 					src_n += n;
+ 					if (src_px->a == 255) {
+ 						src_px += n;
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++						if (n >= 4) {
++							const uint16x4_t v_zero = vdup_n_u16(0);
++							do {
++								NeonDarken34_4Pixels(dst);
++								vst1_u16(anim, v_zero);
++								dst += 4;
++								anim += 4;
++								n -= 4;
++							} while (n >= 4);
++							if (n == 0) break;
++						}
++#endif
+ 						do {
+ 							*dst = MakeTransparent(*dst, 3, 4);
+ 							*anim = 0;
+@@ -227,6 +353,33 @@ inline void Blitter_32bppAnim::Draw(const Blitter::BlitterParams *bp, ZoomLevel
+ 
+ 				default:
+ 					if (src_px->a == 255) {
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++						const uint16x4_t v_mask = vdup_n_u16(0x00FF);
++						const uint16x4_t v_anim_start = vdup_n_u16(PALETTE_ANIM_START);
++						while (n >= 4) {
++							uint16x4_t vn = vld1_u16(src_n);
++							vst1_u16(anim, vn);
++							uint16x4_t cmp = vcge_u16(vand_u16(vn, v_mask), v_anim_start);
++							if (!NeonAnyLaneNonZeroU16x4(cmp)) {
++								vst1q_u32(reinterpret_cast<uint32_t *>(dst), vld1q_u32(reinterpret_cast<const uint32_t *>(src_px)));
++								dst += 4;
++								anim += 4;
++								src_px += 4;
++								src_n += 4;
++								n -= 4;
++								continue;
++							}
++							for (int k = 0; k < 4; ++k) {
++								uint m = GB(*src_n, 0, 8);
++								*dst++ = (m >= PALETTE_ANIM_START) ? AdjustBrightness(this->LookupColourInPalette(m), GB(*src_n, 8, 8)) : src_px->data;
++								src_px++;
++								src_n++;
++							}
++							anim += 4;
++							n -= 4;
++						}
++						if (n == 0) break;
++#endif
+ 						do {
+ 							/* Compiler assumes pointer aliasing, can't optimise this on its own */
+ 							uint m = GB(*src_n, 0, 8);
+@@ -237,6 +390,39 @@ inline void Blitter_32bppAnim::Draw(const Blitter::BlitterParams *bp, ZoomLevel
+ 							src_n++;
+ 						} while (--n != 0);
+ 					} else {
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++						const uint16x4_t v_zero = vdup_n_u16(0);
++						const uint16x4_t v_mask = vdup_n_u16(0x00FF);
++						const uint16x4_t v_anim_start = vdup_n_u16(PALETTE_ANIM_START);
++						while (n >= 4) {
++							uint16x4_t vn = vld1_u16(src_n);
++							vst1_u16(anim, v_zero);
++							uint16x4_t cmp = vcge_u16(vand_u16(vn, v_mask), v_anim_start);
++							if (!NeonAnyLaneNonZeroU16x4(cmp)) {
++								NeonComposeRGBA_4Pixels(src_px, dst);
++								dst += 4;
++								anim += 4;
++								src_px += 4;
++								src_n += 4;
++								n -= 4;
++								continue;
++							}
++							for (int k = 0; k < 4; ++k) {
++								uint m = GB(*src_n, 0, 8);
++								if (m >= PALETTE_ANIM_START) {
++									*dst = ComposeColourPANoCheck(AdjustBrightness(this->LookupColourInPalette(m), GB(*src_n, 8, 8)), src_px->a, *dst);
++								} else {
++									*dst = ComposeColourRGBANoCheck(src_px->r, src_px->g, src_px->b, src_px->a, *dst);
++								}
++								dst++;
++								src_px++;
++								src_n++;
++							}
++							anim += 4;
++							n -= 4;
++						}
++						if (n == 0) break;
++#endif
+ 						do {
+ 							uint m = GB(*src_n, 0, 8);
+ 							*anim++ = 0;
+@@ -292,8 +478,20 @@ void Blitter_32bppAnim::DrawColourMappingRect(void *dst, int width, int height,
+ 	uint16_t *anim = this->ScreenToAnimationBuffer(dst);
+ 
+ 	if (pal == PALETTE_TO_TRANSPARENT) {
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++		const uint16x4_t v_zero = vdup_n_u16(0);
++#endif
+ 		do {
+-			for (int i = 0; i != width; i++) {
++			int i = 0;
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++			for (; i + 4 <= width; i += 4) {
++				NeonMakeTransparent154_4Pixels(udst);
++				vst1_u16(anim, v_zero);
++				udst += 4;
++				anim += 4;
++			}
++#endif
++			for (; i != width; i++) {
+ 				*udst = MakeTransparent(*udst, 154);
+ 				*anim = 0;
+ 				udst++;
+@@ -358,16 +556,30 @@ void Blitter_32bppAnim::DrawRect(void *video, int width, int height, PixelColour
+ 	}
+ 
+ 	Colour colour32 = LookupColourInPalette(colour.p);
++	uint16_t anim_val = colour.p | (DEFAULT_BRIGHTNESS << 8);
+ 	uint16_t *anim_line = this->ScreenToAnimationBuffer(video);
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++	const uint32x4_t v_col = vdupq_n_u32(colour32.data);
++	const uint16x4_t v_anim = vdup_n_u16(anim_val);
++#endif
+ 
+ 	do {
+ 		Colour *dst = (Colour *)video;
+ 		uint16_t *anim = anim_line;
+-
+-		for (int i = width; i > 0; i--) {
++		int i = width;
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++		while (i >= 4) {
++			vst1q_u32(reinterpret_cast<uint32_t *>(dst), v_col);
++			vst1_u16(anim, v_anim);
++			dst += 4;
++			anim += 4;
++			i -= 4;
++		}
++#endif
++		for (; i > 0; i--) {
+ 			*dst = colour32;
+ 			/* Set the colour in the anim-buffer too */
+-			*anim = colour.p | (DEFAULT_BRIGHTNESS << 8);
++			*anim = anim_val;
+ 			dst++;
+ 			anim++;
+ 		}
+@@ -494,30 +706,128 @@ void Blitter_32bppAnim::PaletteAnimate(const Palette &palette)
+ 	 *  Especially when going between toyland and non-toyland. */
+ 	assert(this->palette.first_dirty == PALETTE_ANIM_START || this->palette.first_dirty == 0);
+ 
+-	const uint16_t *anim = this->anim_buf;
+-	Colour *dst = (Colour *)_screen.dst_ptr;
+-
 -	/* Let's walk the anim buffer and try to find the pixels */
-+	/* Walk the anim buffer skipping 4 zero-entries at a time, and track the tight dirty
-+	 * bounding box so non-animated areas are not unnecessarily re-blitted every tick. */
  	const int width = this->anim_buf_width;
-+	const int height = this->anim_buf_height;
- 	const int pitch_offset = _screen.pitch - width;
- 	const int anim_pitch_offset = this->anim_buf_pitch - width;
+-	const int pitch_offset = _screen.pitch - width;
+-	const int anim_pitch_offset = this->anim_buf_pitch - width;
 -	for (int y = this->anim_buf_height; y != 0 ; y--) {
 -		for (int x = width; x != 0 ; x--) {
-+	int dirty_min_x = width;
-+	int dirty_max_x = -1;
-+	int dirty_min_y = height;
-+	int dirty_max_y = -1;
+-			uint16_t value = *anim;
+-			uint8_t colour = GB(value, 0, 8);
+-			if (colour >= PALETTE_ANIM_START) {
+-				/* Update this pixel */
+-				*dst = AdjustBrightness(LookupColourInPalette(colour), GB(value, 8, 8));
++	const int height = this->anim_buf_height;
++	if (width <= 0 || height <= 0) return;
 +
-+	for (int y = 0; y < height; y++) {
-+		int x = 0;
-+		const int aligned_width = width & ~3;
-+		while (x < aligned_width) {
-+			if ((static_cast<uint32_t>(anim[0]) | static_cast<uint32_t>(anim[1]) | static_cast<uint32_t>(anim[2]) | static_cast<uint32_t>(anim[3])) == 0) {
-+				anim += 4;
-+				dst += 4;
-+				x += 4;
-+				continue;
++	struct BandDirty {
++		int min_x;
++		int max_x;
++		int min_y;
++		int max_y;
++	};
++	std::array<BandDirty, VitaRenderPool::MAX_BANDS> band_dirty{};
++	for (auto &bd : band_dirty) {
++		bd = { width, -1, height, -1 };
++	}
++
++	auto ProcessBand = [&](uint32_t band, uint32_t total_bands) {
++		const int y_start = (height * static_cast<int>(band)) / static_cast<int>(total_bands);
++		const int y_end = (height * static_cast<int>(band + 1)) / static_cast<int>(total_bands);
++		if (y_start >= y_end) return;
++
++		const uint16_t *anim = this->anim_buf + y_start * this->anim_buf_pitch;
++		Colour *dst = static_cast<Colour *>(_screen.dst_ptr) + y_start * _screen.pitch;
++		const int pitch_offset = _screen.pitch - width;
++		const int anim_pitch_offset = this->anim_buf_pitch - width;
++
++		int dirty_min_x = width;
++		int dirty_max_x = -1;
++		int dirty_min_y = height;
++		int dirty_max_y = -1;
++
++		for (int y = y_start; y < y_end; y++) {
++			int x = 0;
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++			const int aligned_width = width & ~7;
++			while (x < aligned_width) {
++				uint16x8_t v_anim = vld1q_u16(anim);
++				if (!NeonAnyAnimU16x8(v_anim)) {
++					anim += 8;
++					dst += 8;
++					x += 8;
++					continue;
++				}
++				for (int k = 0; k < 8; ++k) {
++					uint16_t value = *anim;
++					uint8_t colour = GB(value, 0, 8);
++					if (colour >= PALETTE_ANIM_START) {
++						*dst = AdjustBrightness(LookupColourInPalette(colour), GB(value, 8, 8));
++						if (x < dirty_min_x) dirty_min_x = x;
++						if (x > dirty_max_x) dirty_max_x = x;
++						if (y < dirty_min_y) dirty_min_y = y;
++						if (y > dirty_max_y) dirty_max_y = y;
++					}
++					dst++;
++					anim++;
++					x++;
++				}
+ 			}
+-			dst++;
+-			anim++;
++#else
++			const int aligned_width = width & ~3;
++			while (x < aligned_width) {
++				if ((static_cast<uint32_t>(anim[0]) | static_cast<uint32_t>(anim[1]) | static_cast<uint32_t>(anim[2]) | static_cast<uint32_t>(anim[3])) == 0) {
++					anim += 4;
++					dst += 4;
++					x += 4;
++					continue;
++				}
++				for (int k = 0; k < 4; ++k) {
++					uint16_t value = *anim;
++					uint8_t colour = GB(value, 0, 8);
++					if (colour >= PALETTE_ANIM_START) {
++						*dst = AdjustBrightness(LookupColourInPalette(colour), GB(value, 8, 8));
++						if (x < dirty_min_x) dirty_min_x = x;
++						if (x > dirty_max_x) dirty_max_x = x;
++						if (y < dirty_min_y) dirty_min_y = y;
++						if (y > dirty_max_y) dirty_max_y = y;
++					}
++					dst++;
++					anim++;
++					x++;
++				}
 +			}
-+			for (int k = 0; k < 4; ++k) {
++#endif
++			while (x < width) {
 +				uint16_t value = *anim;
 +				uint8_t colour = GB(value, 0, 8);
 +				if (colour >= PALETTE_ANIM_START) {
@@ -321,24 +687,29 @@ index 9fb5e89..0eb0e40 100644
 +				anim++;
 +				x++;
 +			}
++			dst += pitch_offset;
++			anim += anim_pitch_offset;
 +		}
-+		while (x < width) {
- 			uint16_t value = *anim;
- 			uint8_t colour = GB(value, 0, 8);
- 			if (colour >= PALETTE_ANIM_START) {
--				/* Update this pixel */
- 				*dst = AdjustBrightness(LookupColourInPalette(colour), GB(value, 8, 8));
-+				if (x < dirty_min_x) dirty_min_x = x;
-+				if (x > dirty_max_x) dirty_max_x = x;
-+				if (y < dirty_min_y) dirty_min_y = y;
-+				if (y > dirty_max_y) dirty_max_y = y;
- 			}
- 			dst++;
- 			anim++;
-+			x++;
++
++		band_dirty[band] = { dirty_min_x, dirty_max_x, dirty_min_y, dirty_max_y };
++	};
++
++	const uint32_t bands = (height >= 192) ? VitaRenderPool::MAX_BANDS : 1;
++	VitaRenderPool::Get().RunParallel(bands, ProcessBand);
++
++	int dirty_min_x = width;
++	int dirty_max_x = -1;
++	int dirty_min_y = height;
++	int dirty_max_y = -1;
++	for (uint32_t b = 0; b < bands; ++b) {
++		if (band_dirty[b].max_x >= band_dirty[b].min_x) {
++			if (band_dirty[b].min_x < dirty_min_x) dirty_min_x = band_dirty[b].min_x;
++			if (band_dirty[b].max_x > dirty_max_x) dirty_max_x = band_dirty[b].max_x;
++			if (band_dirty[b].min_y < dirty_min_y) dirty_min_y = band_dirty[b].min_y;
++			if (band_dirty[b].max_y > dirty_max_y) dirty_max_y = band_dirty[b].max_y;
  		}
- 		dst += pitch_offset;
- 		anim += anim_pitch_offset;
+-		dst += pitch_offset;
+-		anim += anim_pitch_offset;
  	}
  
 -	/* Make sure the backend redraws the whole screen */
@@ -366,6 +737,59 @@ index 214aade..b3337d5 100644
  		video = (uint32_t *)video + _screen.pitch;
  	} while (--height);
  }
+diff --git a/src/blitter/32bpp_optimized.cpp b/src/blitter/32bpp_optimized.cpp
+index 3fc7270..11c4b97 100644
+--- a/src/blitter/32bpp_optimized.cpp
++++ b/src/blitter/32bpp_optimized.cpp
+@@ -12,6 +12,9 @@
+ #include "../settings_type.h"
+ #include "../palette_func.h"
+ #include "32bpp_optimized.hpp"
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++#include <arm_neon.h>
++#endif
+ 
+ #include "../safeguards.h"
+ 
+@@ -190,6 +193,19 @@ inline void Blitter_32bppOptimized::Draw(const Blitter::BlitterParams *bp, ZoomL
+ 					src_n += n;
+ 					if (src_px->a == 255) {
+ 						src_px += n;
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++						while (n >= 4) {
++							uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t *>(dst));
++							uint16x8_t lo = vmulq_n_u16(vmovl_u8(vget_low_u8(v)), 3);
++							uint16x8_t hi = vmulq_n_u16(vmovl_u8(vget_high_u8(v)), 3);
++							uint8x16_t res = vcombine_u8(vshrn_n_u16(lo, 2), vshrn_n_u16(hi, 2));
++							uint32x4_t out = vorrq_u32(vreinterpretq_u32_u8(res), vdupq_n_u32(0xFF000000u));
++							vst1q_u32(reinterpret_cast<uint32_t *>(dst), out);
++							dst += 4;
++							n -= 4;
++						}
++						if (n == 0) break;
++#endif
+ 						do {
+ 							*dst = MakeTransparent(*dst, 3, 4);
+ 							dst++;
+@@ -220,6 +236,18 @@ inline void Blitter_32bppOptimized::Draw(const Blitter::BlitterParams *bp, ZoomL
+ 
+ 				default:
+ 					if (src_px->a == 255) {
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++						if constexpr (!Tpal_to_rgb) {
++							while (n >= 4) {
++								vst1q_u32(reinterpret_cast<uint32_t *>(dst), vld1q_u32(reinterpret_cast<const uint32_t *>(src_px)));
++								dst += 4;
++								src_px += 4;
++								src_n += 4;
++								n -= 4;
++							}
++							if (n == 0) break;
++						}
++#endif
+ 						/* faster than memcpy(), n is usually low */
+ 						do {
+ 							if (Tpal_to_rgb && *src_n != 0) {
 diff --git a/src/bootstrap_gui.cpp b/src/bootstrap_gui.cpp
 index 0589605..432a9b6 100644
 --- a/src/bootstrap_gui.cpp
@@ -3897,10 +4321,118 @@ index a7902f6..142ab3c 100644
  
  private:
 diff --git a/src/gfx.cpp b/src/gfx.cpp
-index ccb55bf..c12373f 100644
+index ccb55bf..7693b0e 100644
 --- a/src/gfx.cpp
 +++ b/src/gfx.cpp
-@@ -1372,8 +1372,11 @@ void DrawMouseCursor()
+@@ -472,6 +472,22 @@ void DrawRectOutline(const Rect &r, PixelColour colour, int width, int dash)
+  * Set the colour remap to be for the given colour.
+  * @param colour the new colour of the remap.
+  */
++static void FillTextColourRemap(ExtendedTextColour colour, uint8_t remap[3])
++{
++	remap[0] = 0;
++	if (colour == TextColour::Invalid) {
++		remap[1] = 0;
++		remap[2] = 0;
++		return;
++	}
++
++	bool no_shade = colour.flags.Test(ExtendedTextColourFlag::NoShade) || colour.colour == TextColour::Black;
++	bool raw_colour = colour.flags.Test(ExtendedTextColourFlag::IsPaletteColour);
++
++	remap[1] = raw_colour ? to_underlying(colour.colour) : _string_colourmap[to_underlying(colour.colour)].p;
++	remap[2] = no_shade ? 0 : 1;
++}
++
+ static void SetColourRemap(ExtendedTextColour colour)
+ {
+ 	if (colour == TextColour::Invalid) return;
+@@ -1005,6 +1021,26 @@ static BlitterMode GetBlitterMode(PaletteID pal)
+  * @param y    Top coordinate of image in viewport, scaled by zoom
+  * @param sub  If available, draw only specified part of the sprite
+  */
++bool IsViewportSpritePickerActive()
++{
++	return _newgrf_debug_sprite_picker.mode == SPM_REDRAW;
++}
++
++/**
++ * Ensure a viewport sprite and any referenced recolour table are resident in the sprite cache
++ * and have up-to-date LRU counters before concurrent banded rendering begins.
++ */
++void PreloadSpriteViewport(SpriteID img, PaletteID pal)
++{
++	SpriteID real_sprite = GB(img, 0, SPRITE_WIDTH);
++	(void)GetSprite(real_sprite, SpriteType::Normal);
++	if (HasBit(img, PALETTE_MODIFIER_TRANSPARENT)) {
++		(void)GetNonSprite(GB(pal, 0, PALETTE_WIDTH), SpriteType::Recolour);
++	} else if (pal != PAL_NONE && !HasBit(pal, PALETTE_TEXT_RECOLOUR)) {
++		(void)GetNonSprite(GB(pal, 0, PALETTE_WIDTH), SpriteType::Recolour);
++	}
++}
++
+ void DrawSpriteViewport(SpriteID img, PaletteID pal, int x, int y, const SubSprite *sub)
+ {
+ 	SpriteID real_sprite = GB(img, 0, SPRITE_WIDTH);
+@@ -1066,7 +1102,7 @@ void DrawSprite(SpriteID img, PaletteID pal, int x, int y, const SubSprite *sub,
+  * @tparam SCALED_XY Whether the X and Y are scaled or unscaled.
+  */
+ template <int ZOOM_BASE, bool SCALED_XY>
+-static void GfxBlitter(const Sprite * const sprite, int x, int y, BlitterMode mode, const SubSprite * const sub, SpriteID sprite_id, ZoomLevel zoom, const DrawPixelInfo *dst = nullptr)
++static void GfxBlitter(const Sprite * const sprite, int x, int y, BlitterMode mode, const SubSprite * const sub, SpriteID sprite_id, ZoomLevel zoom, const DrawPixelInfo *dst = nullptr, const uint8_t *remap_override = nullptr)
+ {
+ 	const DrawPixelInfo *dpi = (dst != nullptr) ? dst : _cur_dpi;
+ 	Blitter::BlitterParams bp;
+@@ -1115,7 +1151,7 @@ static void GfxBlitter(const Sprite * const sprite, int x, int y, BlitterMode mo
+ 
+ 	bp.dst = dpi->dst_ptr;
+ 	bp.pitch = dpi->pitch;
+-	bp.remap = _colour_remap_ptr;
++	bp.remap = (remap_override != nullptr) ? remap_override : _colour_remap_ptr;
+ 
+ 	assert(sprite->width > 0);
+ 	assert(sprite->height > 0);
+@@ -1247,6 +1283,39 @@ static void GfxMainBlitterViewport(const Sprite *sprite, int x, int y, BlitterMo
+ 	GfxBlitter<ZOOM_BASE, false>(sprite, x, y, mode, sub, sprite_id, _cur_dpi->zoom);
+ }
+ 
++/**
++ * Thread-safe viewport sprite blitting into an explicit horizontal band DrawPixelInfo.
++ * Reads only pre-cached sprites and uses stack-local remap state (no mutable globals).
++ */
++void DrawSpriteViewportToDpi(SpriteID img, PaletteID pal, int x, int y, const SubSprite *sub, const DrawPixelInfo *dpi)
++{
++	SpriteID real_sprite = GB(img, 0, SPRITE_WIDTH);
++	const Sprite *sprite = GetCachedSprite(real_sprite, SpriteType::Normal);
++	if (sprite == nullptr) return;
++
++	uint8_t local_text_remap[3];
++	const uint8_t *remap = nullptr;
++	BlitterMode mode = BlitterMode::Normal;
++
++	if (HasBit(img, PALETTE_MODIFIER_TRANSPARENT)) {
++		pal = GB(pal, 0, PALETTE_WIDTH);
++		const uint8_t *recolour = GetCachedNonSprite(pal, SpriteType::Recolour);
++		if (recolour != nullptr) remap = recolour + 1;
++		mode = (pal == PALETTE_TO_TRANSPARENT) ? BlitterMode::Transparent : BlitterMode::TransparentRemap;
++	} else if (pal != PAL_NONE) {
++		if (HasBit(pal, PALETTE_TEXT_RECOLOUR)) {
++			FillTextColourRemap((TextColour)GB(pal, 0, PALETTE_WIDTH), local_text_remap);
++			remap = local_text_remap;
++		} else {
++			const uint8_t *recolour = GetCachedNonSprite(GB(pal, 0, PALETTE_WIDTH), SpriteType::Recolour);
++			if (recolour != nullptr) remap = recolour + 1;
++		}
++		mode = GetBlitterMode(pal);
++	}
++
++	GfxBlitter<ZOOM_BASE, false>(sprite, x, y, mode, sub, real_sprite, dpi->zoom, dpi, remap);
++}
++
+ static void GfxMainBlitter(const Sprite *sprite, int x, int y, BlitterMode mode, const SubSprite *sub, SpriteID sprite_id, ZoomLevel zoom)
+ {
+ 	GfxBlitter<1, true>(sprite, x, y, mode, sub, sprite_id, zoom);
+@@ -1372,8 +1441,11 @@ void DrawMouseCursor()
  	}
  
  	/* Determine visible area */
@@ -3914,7 +4446,7 @@ index ccb55bf..c12373f 100644
  	if (left < 0) {
  		width += left;
  		left = 0;
-@@ -1383,8 +1386,8 @@ void DrawMouseCursor()
+@@ -1383,8 +1455,8 @@ void DrawMouseCursor()
  	}
  	if (width <= 0) return;
  
@@ -3925,7 +4457,7 @@ index ccb55bf..c12373f 100644
  	if (top < 0) {
  		height += top;
  		top = 0;
-@@ -1406,8 +1409,42 @@ void DrawMouseCursor()
+@@ -1406,8 +1478,42 @@ void DrawMouseCursor()
  
  	/* Draw cursor on screen */
  	_cur_dpi = &_screen;
@@ -3970,6 +4502,20 @@ index ccb55bf..c12373f 100644
  	}
  
  	VideoDriver::GetInstance()->MakeDirty(_cursor.draw_pos.x, _cursor.draw_pos.y, _cursor.draw_size.x, _cursor.draw_size.y);
+diff --git a/src/gfx_func.h b/src/gfx_func.h
+index fdbc8fb..f013f91 100644
+--- a/src/gfx_func.h
++++ b/src/gfx_func.h
+@@ -91,6 +91,9 @@ Dimension GetSpriteSize(SpriteID sprid, Point *offset = nullptr, ZoomLevel zoom
+ Dimension GetScaledSpriteSize(SpriteID sprid); /* widget.cpp */
+ Dimension GetSquareScaledSpriteSize(SpriteID sprid); /* widget.cpp */
+ void DrawSpriteViewport(SpriteID img, PaletteID pal, int x, int y, const SubSprite *sub = nullptr);
++void PreloadSpriteViewport(SpriteID img, PaletteID pal);
++void DrawSpriteViewportToDpi(SpriteID img, PaletteID pal, int x, int y, const SubSprite *sub, const DrawPixelInfo *dpi);
++bool IsViewportSpritePickerActive();
+ void DrawSprite(SpriteID img, PaletteID pal, int x, int y, const SubSprite *sub = nullptr, ZoomLevel zoom = _gui_zoom);
+ void DrawSpriteIgnorePadding(SpriteID img, PaletteID pal, const Rect &r, Alignment align); /* widget.cpp */
+ std::unique_ptr<uint32_t[]> DrawSpriteToRgbaBuffer(SpriteID spriteId, ZoomLevel zoom = _gui_zoom);
 diff --git a/src/gfx_type.h b/src/gfx_type.h
 index 6ddfc32..e571c5a 100644
 --- a/src/gfx_type.h
@@ -4352,7 +4898,7 @@ index e95dd21..1e3ac51 100644
 +STR_CONTROLS_RESET_DEFAULTS                                     :{BLACK}Reset Defaults
 +STR_CONTROLS_SAVE                                               :{BLACK}Save
 diff --git a/src/music/CMakeLists.txt b/src/music/CMakeLists.txt
-index cf60e78..2ee65ea 100644
+index cf60e78..90250c7 100644
 --- a/src/music/CMakeLists.txt
 +++ b/src/music/CMakeLists.txt
 @@ -28,7 +28,7 @@ if(NOT OPTION_DEDICATED)
@@ -4364,6 +4910,1164 @@ index cf60e78..2ee65ea 100644
      )
  
      add_files(
+@@ -41,6 +41,8 @@ if(NOT OPTION_DEDICATED)
+         midi.h
+         midifile.cpp
+         midifile.hpp
++        vita_m.cpp
++        vita_m.h
+     )
+ endif()
+ 
+diff --git a/src/music/vita_m.cpp b/src/music/vita_m.cpp
+new file mode 100644
+index 0000000..6f8dd40
+--- /dev/null
++++ b/src/music/vita_m.cpp
+@@ -0,0 +1,951 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file vita_m.cpp Built-in polyphonic General MIDI synthesizer music driver for PlayStation Vita. */
++
++#include "../stdafx.h"
++#include "vita_m.h"
++#include "../base_media_music.h"
++#include "../core/math_func.hpp"
++#include "../debug.h"
++#include "../mixer.h"
++
++#include <algorithm>
++#include <cmath>
++#include <mutex>
++#ifdef __vita__
++#include <cstdio>
++#include "../core/format.hpp"
++#endif
++
++#include "../safeguards.h"
++
++#ifdef __vita__
++/** Register the built-in MIDI synthesizer as the default PS Vita music driver (priority 5 > null 0). */
++static FMusicDriver_Vita iFMusicDriver_Vita;
++#endif
++
++namespace {
++
++constexpr float TWO_PI = 6.28318530717958647692f;
++constexpr size_t RENDER_SUBBLOCK = 64; ///< 1.33 ms event granularity at 48 kHz
++
++std::mutex _vita_midi_mutex;
++VitaMidiSynth _vita_midi_synth;
++bool _vita_midi_active = false;
++
++void RenderVitaMusicStream(int16_t *buffer, size_t samples)
++{
++	std::unique_lock<std::mutex> lock{_vita_midi_mutex, std::try_to_lock};
++	if (!lock.owns_lock() || !_vita_midi_active) return;
++	_vita_midi_synth.Render(buffer, samples);
++}
++
++inline float NoteToFreq(uint8_t note, float bend_semitones)
++{
++	float semitones = (static_cast<float>(note) - 69.0f) + bend_semitones;
++	return 440.0f * std::pow(2.0f, semitones * (1.0f / 12.0f));
++}
++
++inline float ExpCoeff(float time_s, float sample_rate)
++{
++	if (time_s <= 0.0005f) return 0.0f;
++	/* Reach -60 dB (0.001) in time_s seconds. */
++	return std::exp(-6.907755f / (time_s * sample_rate));
++}
++
++} // namespace
++
++VitaMidiSynth::VitaMidiSynth()
++{
++	for (size_t i = 0; i <= SIN_TABLE_SIZE; ++i) {
++		this->sin_table[i] = std::sin(TWO_PI * static_cast<float>(i) / static_cast<float>(SIN_TABLE_SIZE));
++	}
++	this->Reset();
++}
++
++void VitaMidiSynth::SetSampleRate(uint32_t rate)
++{
++	this->sample_rate = std::max<uint32_t>(rate, 8000);
++	this->inv_sample_rate = 1.0f / static_cast<float>(this->sample_rate);
++}
++
++void VitaMidiSynth::SetMasterVolume(uint8_t vol)
++{
++	/* Match OpenTTD's perceptual loudness curve (0..127 -> 0.0..0.95). */
++	float norm = static_cast<float>(std::min<uint8_t>(vol, 127)) / 127.0f;
++	this->master_gain = norm * norm * 0.95f;
++}
++
++void VitaMidiSynth::ResetChannels()
++{
++	for (auto &ch : this->channels) {
++		ch = ChannelState{};
++	}
++	this->running_status = 0;
++}
++
++void VitaMidiSynth::Reset()
++{
++	this->ResetChannels();
++	for (auto &v : this->voices) {
++		v = Voice{};
++	}
++	std::fill(this->reverb_l.begin(), this->reverb_l.end(), 0.0f);
++	std::fill(this->reverb_r.begin(), this->reverb_r.end(), 0.0f);
++	this->reverb_pos_l = 0;
++	this->reverb_pos_r = 0;
++	this->reverb_lp_l = 0.0f;
++	this->reverb_lp_r = 0.0f;
++	this->voice_age_counter = 0;
++	this->has_sequence = false;
++	this->loop_sequence = false;
++	this->next_block = 0;
++	this->played_frames = 0;
++	this->start_time_us = 0;
++	this->play_time_us = 0;
++	this->end_time_us = 0;
++	this->tail_frames_remaining = 0;
++	this->sequence.blocks.clear();
++	this->sequence.tempos.clear();
++}
++
++void VitaMidiSynth::LoadSequence(MidiFile &&file, bool loop, uint32_t override_start_tick, uint32_t override_end_tick)
++{
++	this->Reset();
++	this->sequence.MoveFrom(file);
++	if (this->sequence.blocks.empty()) return;
++
++	this->has_sequence = true;
++	this->loop_sequence = loop;
++	this->next_block = 0;
++	this->played_frames = 0;
++	this->start_time_us = 0;
++	this->play_time_us = 0;
++	this->end_time_us = this->sequence.blocks.back().realtime;
++
++	/* Respect optional song start/end tick overrides (e.g. original TTD music metadata). */
++	if (override_start_tick > 0) {
++		for (size_t i = 0; i < this->sequence.blocks.size(); ++i) {
++			if (this->sequence.blocks[i].ticktime >= override_start_tick) {
++				this->next_block = i;
++				this->start_time_us = this->sequence.blocks[i].realtime;
++				this->play_time_us = this->start_time_us;
++				break;
++			}
++			/* Apply program changes & controllers prior to start tick without triggering notes. */
++			const auto &blk = this->sequence.blocks[i];
++			size_t pos = 0;
++			uint8_t rs = 0;
++			while (pos < blk.data.size()) {
++				uint8_t b = blk.data[pos];
++				if (b >= 0x80) {
++					if (b == 0xF0 || b == 0xF7) {
++						pos++;
++						while (pos < blk.data.size() && blk.data[pos] != 0xF7) pos++;
++						if (pos < blk.data.size()) pos++;
++						continue;
++					}
++					if (b >= 0xF8) { pos++; continue; }
++					rs = b;
++					pos++;
++				}
++				uint8_t status = rs & 0xF0;
++				uint8_t ch = rs & 0x0F;
++				if (status == 0xC0 && pos < blk.data.size()) {
++					this->channels[ch].program = blk.data[pos++] & 0x7F;
++				} else if (status == 0xB0 && pos + 1 < blk.data.size()) {
++					uint8_t cc = blk.data[pos++] & 0x7F;
++					uint8_t val = blk.data[pos++] & 0x7F;
++					this->ControlChange(ch, cc, val);
++				} else if ((status == 0x80 || status == 0x90 || status == 0xA0 || status == 0xE0) && pos + 1 < blk.data.size()) {
++					pos += 2;
++				} else if (status == 0xD0 && pos < blk.data.size()) {
++					pos += 1;
++				} else {
++					break;
++				}
++			}
++		}
++	}
++
++	if (override_end_tick > 0) {
++		for (const auto &blk : this->sequence.blocks) {
++			if (blk.ticktime >= override_end_tick) {
++				this->end_time_us = blk.realtime;
++				break;
++			}
++		}
++	}
++
++	/* Allow ~0.9s natural decay tail after the final MIDI event before signaling song end. */
++	this->tail_frames_remaining = (this->sample_rate * 9) / 10;
++}
++
++void VitaMidiSynth::StopSequence()
++{
++	this->has_sequence = false;
++	this->loop_sequence = false;
++	this->next_block = 0;
++	this->tail_frames_remaining = 0;
++	for (uint8_t ch = 0; ch < NUM_CHANNELS; ++ch) {
++		this->AllNotesOff(ch, true);
++	}
++	this->ResetChannels();
++}
++
++bool VitaMidiSynth::IsPlaying() const
++{
++	if (!this->has_sequence) return false;
++	if (this->loop_sequence) return true;
++	if (this->next_block < this->sequence.blocks.size() && this->play_time_us <= this->end_time_us) return true;
++	return this->tail_frames_remaining > 0;
++}
++
++inline float VitaMidiSynth::FastSin(float phase) const
++{
++	float wrapped = phase - std::floor(phase);
++	float fidx = wrapped * static_cast<float>(SIN_TABLE_SIZE);
++	size_t idx = static_cast<size_t>(fidx);
++	float frac = fidx - static_cast<float>(idx);
++	return this->sin_table[idx] + frac * (this->sin_table[idx + 1] - this->sin_table[idx]);
++}
++
++inline float VitaMidiSynth::NextNoise()
++{
++	uint32_t x = this->rng_state;
++	x ^= x << 13;
++	x ^= x >> 17;
++	x ^= x << 5;
++	this->rng_state = x;
++	return (static_cast<float>(x & 0xFFFFu) * (2.0f / 65535.0f)) - 1.0f;
++}
++
++VitaMidiSynth::Patch VitaMidiSynth::GetGmPatch(uint8_t program)
++{
++	/* Tuned 2-operator FM presets grouped by General MIDI instrument family. */
++	switch (program) {
++		/* Electric Pianos (4, 5): warm DX7-style bell tine */
++		case 4: case 5:
++			return { 14.0f, 0.85f, 4.5f, 0.05f, 0.004f, 1.4f, 0.25f, 0.35f, 0.03f, 0.002f, 0.90f };
++		/* Harpsichord / Clavinet (6, 7): crisp plucked brightness */
++		case 6: case 7:
++			return { 3.0f, 1.9f, 5.5f, 0.22f, 0.003f, 0.85f, 0.12f, 0.18f, 0.0f, 0.0f, 0.82f };
++		/* Slap / Synth Bass (36-39): punchy resonant low-end */
++		case 36: case 37: case 38: case 39:
++			return { 1.0f, 2.2f, 8.0f, 0.25f, 0.004f, 0.55f, 0.45f, 0.15f, 0.0f, 0.0f, 1.15f };
++		/* Timpani (47) */
++		case 47:
++			return { 1.42f, 2.4f, 9.0f, 0.15f, 0.005f, 0.65f, 0.0f, 0.35f, 0.0f, 0.0f, 1.10f };
++		/* Orchestral Harp / Pizzicato (45, 46) */
++		case 45: case 46:
++			return { 2.0f, 1.2f, 6.0f, 0.08f, 0.004f, 0.70f, 0.05f, 0.30f, 0.0f, 0.0f, 0.90f };
++		default:
++			break;
++	}
++
++	switch (program >> 3) {
++		case 0: /* 0-7: Piano */
++			return { 1.0f, 1.55f, 3.2f, 0.12f, 0.004f, 1.6f, 0.18f, 0.32f, 0.0f, 0.0012f, 0.95f };
++		case 1: /* 8-15: Chromatic Percussion (Vibes, Marimba, Bells) */
++			return { (program >= 14) ? 3.5f : 4.0f, 1.4f, 5.5f, 0.04f, 0.003f, 0.75f, 0.02f, 0.28f, 0.04f, 0.0f, 0.85f };
++		case 2: /* 16-23: Organ & Accordion */
++			return { 2.0f, 1.15f, 0.3f, 0.18f, 0.012f, 0.40f, 0.88f, 0.14f, 0.04f, 0.0025f, 0.80f };
++		case 3: /* 24-31: Guitar (Acoustic / Clean / Overdrive / Distortion) */
++			if (program >= 29) {
++				return { 1.0f, 2.8f, 1.2f, 0.38f, 0.006f, 0.90f, 0.65f, 0.20f, 0.05f, 0.002f, 0.78f };
++			}
++			return { 2.0f, 1.45f, 4.8f, 0.14f, 0.004f, 1.05f, 0.16f, 0.25f, 0.02f, 0.001f, 0.90f };
++		case 4: /* 32-39: Bass */
++			return { 1.0f, 1.35f, 4.0f, 0.16f, 0.005f, 0.80f, 0.55f, 0.16f, 0.0f, 0.0f, 1.20f };
++		case 5: /* 40-47: Solo Strings */
++			return { 1.0f, 1.30f, 0.4f, 0.24f, 0.065f, 0.35f, 0.82f, 0.28f, 0.08f, 0.0025f, 0.82f };
++		case 6: /* 48-55: Ensemble Strings & Choir */
++			return { 1.0f, 1.05f, 0.25f, 0.18f, 0.110f, 0.45f, 0.85f, 0.42f, 0.07f, 0.0045f, 0.76f };
++		case 7: /* 56-63: Brass */
++			return { 1.0f, 2.05f, 1.1f, 0.28f, 0.032f, 0.30f, 0.78f, 0.18f, 0.05f, 0.0025f, 0.85f };
++		case 8: /* 64-71: Reed (Sax, Oboe, Clarinet) */
++			return { (program == 71) ? 3.0f : 1.0f, 1.65f, 0.8f, 0.22f, 0.024f, 0.35f, 0.76f, 0.16f, 0.07f, 0.0015f, 0.84f };
++		case 9: /* 72-79: Pipe (Flute, Piccolo, Pan Flute) */
++			return { 2.0f, 0.42f, 1.8f, 0.06f, 0.035f, 0.25f, 0.80f, 0.18f, 0.09f, 0.0f, 0.86f };
++		case 10: /* 80-87: Synth Lead */
++			return { (program == 80) ? 3.0f : 1.0f, 2.25f, 0.8f, 0.30f, 0.008f, 0.35f, 0.75f, 0.20f, 0.06f, 0.003f, 0.78f };
++		case 11: /* 88-95: Synth Pad */
++			return { 2.0f, 0.95f, 0.4f, 0.12f, 0.160f, 0.60f, 0.82f, 0.55f, 0.06f, 0.0055f, 0.72f };
++		case 12: /* 96-103: Synth Effects */
++			return { 3.5f, 1.60f, 2.0f, 0.18f, 0.040f, 0.75f, 0.55f, 0.40f, 0.10f, 0.004f, 0.75f };
++		case 13: /* 104-111: Ethnic (Sitar, Banjo, Koto) */
++			return { 3.0f, 2.10f, 4.5f, 0.28f, 0.004f, 0.80f, 0.15f, 0.24f, 0.04f, 0.0015f, 0.86f };
++		case 14: /* 112-119: Percussive (Steel Drums, Woodblock, Taiko) */
++			return { 2.41f, 1.85f, 7.5f, 0.12f, 0.003f, 0.40f, 0.0f, 0.18f, 0.0f, 0.0f, 0.92f };
++		default: /* 120-127: Sound Effects */
++			return { 2.76f, 2.00f, 3.0f, 0.25f, 0.015f, 0.50f, 0.20f, 0.25f, 0.0f, 0.0f, 0.65f };
++	}
++}
++
++VitaMidiSynth::Voice &VitaMidiSynth::AllocateVoice(uint8_t channel, uint8_t note)
++{
++	/* Re-trigger same note on same melodic channel to avoid voice pileups. */
++	if (channel != 9) {
++		for (auto &v : this->voices) {
++			if (v.active && !v.percussion && v.channel == channel && v.note == note) {
++				return v;
++			}
++		}
++	}
++
++	/* First look for an inactive slot. */
++	for (auto &v : this->voices) {
++		if (!v.active) return v;
++	}
++
++	/* Prefer stealing the quietest releasing voice. */
++	Voice *best = nullptr;
++	float best_env = 1e9f;
++	for (auto &v : this->voices) {
++		if (v.stage == EnvStage::Release && v.env < best_env) {
++			best_env = v.env;
++			best = &v;
++		}
++	}
++	if (best != nullptr) return *best;
++
++	/* Otherwise steal the oldest active voice. */
++	best = &this->voices[0];
++	for (auto &v : this->voices) {
++		if (v.age < best->age) best = &v;
++	}
++	return *best;
++}
++
++void VitaMidiSynth::TriggerPercussion(Voice &v, uint8_t note, float vel_gain)
++{
++	v = Voice{};
++	v.active = true;
++	v.percussion = true;
++	v.channel = 9;
++	v.note = note;
++	v.age = ++this->voice_age_counter;
++	v.stage = EnvStage::Decay;
++	v.env = 1.0f;
++	v.sustain_lvl = 0.0f;
++	v.velocity_gain = vel_gain;
++
++	float sr = static_cast<float>(this->sample_rate);
++	switch (note) {
++		case 35: case 36: /* Bass / Kick Drum */
++			v.pitch_start = (note == 35) ? 135.0f : 155.0f;
++			v.pitch_end = (note == 35) ? 44.0f : 48.0f;
++			v.pitch_decay = ExpCoeff(0.055f, sr);
++			v.decay_mul = ExpCoeff(0.24f, sr);
++			v.tone_mix = 1.15f;
++			v.noise_mix = 0.14f;
++			v.lp_coeff = 0.18f;
++			break;
++
++		case 37: /* Side Stick / Rimshot */
++			v.pitch_start = 920.0f;
++			v.pitch_end = 420.0f;
++			v.pitch_decay = ExpCoeff(0.015f, sr);
++			v.decay_mul = ExpCoeff(0.055f, sr);
++			v.tone_mix = 0.70f;
++			v.noise_mix = 0.45f;
++			v.lp_coeff = 0.65f;
++			break;
++
++		case 38: case 40: /* Acoustic / Electric Snare */
++			v.pitch_start = (note == 38) ? 235.0f : 260.0f;
++			v.pitch_end = 155.0f;
++			v.pitch_decay = ExpCoeff(0.030f, sr);
++			v.decay_mul = ExpCoeff(0.19f, sr);
++			v.tone_mix = 0.55f;
++			v.noise_mix = 0.90f;
++			v.lp_coeff = 0.52f;
++			break;
++
++		case 39: /* Hand Clap */
++			v.pitch_start = 600.0f;
++			v.pitch_end = 600.0f;
++			v.pitch_decay = 1.0f;
++			v.decay_mul = ExpCoeff(0.14f, sr);
++			v.tone_mix = 0.0f;
++			v.noise_mix = 0.95f;
++			v.lp_coeff = 0.42f;
++			break;
++
++		case 42: case 44: /* Closed / Pedal Hi-Hat */
++			v.pitch_start = 3100.0f;
++			v.pitch_end = 3100.0f;
++			v.pitch_decay = 1.0f;
++			v.mod_ratio = 1.47f;
++			v.mod_index = 2.8f;
++			v.decay_mul = ExpCoeff((note == 42) ? 0.065f : 0.095f, sr);
++			v.tone_mix = 0.25f;
++			v.noise_mix = 0.60f;
++			v.lp_coeff = 0.92f;
++			break;
++
++		case 46: /* Open Hi-Hat */
++			v.pitch_start = 2900.0f;
++			v.pitch_end = 2900.0f;
++			v.pitch_decay = 1.0f;
++			v.mod_ratio = 1.47f;
++			v.mod_index = 2.8f;
++			v.decay_mul = ExpCoeff(0.36f, sr);
++			v.tone_mix = 0.25f;
++			v.noise_mix = 0.62f;
++			v.lp_coeff = 0.90f;
++			break;
++
++		case 41: case 43: case 45: case 47: case 48: case 50: { /* Toms */
++			float idx = static_cast<float>(note - 41) / 9.0f;
++			v.pitch_start = 130.0f + idx * 150.0f;
++			v.pitch_end = 75.0f + idx * 85.0f;
++			v.pitch_decay = ExpCoeff(0.08f, sr);
++			v.decay_mul = ExpCoeff(0.28f - idx * 0.08f, sr);
++			v.tone_mix = 0.95f;
++			v.noise_mix = 0.12f;
++			v.lp_coeff = 0.25f;
++			break;
++		}
++
++		case 49: case 51: case 52: case 53: case 55: case 57: case 59: /* Crash / Ride / Splash Cymbals */
++			v.pitch_start = (note == 51 || note == 59) ? 1850.0f : 1420.0f;
++			v.pitch_end = v.pitch_start;
++			v.pitch_decay = 1.0f;
++			v.mod_ratio = 1.618f;
++			v.mod_index = 3.2f;
++			v.decay_mul = ExpCoeff((note == 51 || note == 53) ? 0.55f : 0.85f, sr);
++			v.tone_mix = 0.30f;
++			v.noise_mix = 0.58f;
++			v.lp_coeff = 0.86f;
++			break;
++
++		case 56: /* Cowbell */
++			v.pitch_start = 540.0f;
++			v.pitch_end = 540.0f;
++			v.pitch_decay = 1.0f;
++			v.mod_ratio = 1.481f;
++			v.mod_index = 1.6f;
++			v.decay_mul = ExpCoeff(0.18f, sr);
++			v.tone_mix = 0.72f;
++			v.noise_mix = 0.05f;
++			v.lp_coeff = 0.70f;
++			break;
++
++		case 54: case 69: case 70: case 82: /* Tambourine / Cabasa / Maracas / Shaker */
++			v.pitch_start = 4200.0f;
++			v.pitch_end = 4200.0f;
++			v.pitch_decay = 1.0f;
++			v.decay_mul = ExpCoeff(0.11f, sr);
++			v.tone_mix = 0.12f;
++			v.noise_mix = 0.55f;
++			v.lp_coeff = 0.95f;
++			break;
++
++		default: { /* Bongos, Congas, Timbales, Woodblocks, Triangle, etc. */
++			float freq = NoteToFreq(note, 0.0f);
++			v.pitch_start = Clamp(freq * 1.15f, 110.0f, 2400.0f);
++			v.pitch_end = Clamp(freq * 0.85f, 90.0f, 2000.0f);
++			v.pitch_decay = ExpCoeff(0.04f, sr);
++			v.mod_ratio = 2.0f;
++			v.mod_index = 0.8f;
++			v.decay_mul = ExpCoeff((note >= 80) ? 0.32f : 0.16f, sr);
++			v.tone_mix = 0.75f;
++			v.noise_mix = 0.15f;
++			v.lp_coeff = 0.55f;
++			break;
++		}
++	}
++	v.base_freq = v.pitch_start;
++}
++
++void VitaMidiSynth::NoteOn(uint8_t channel, uint8_t note, uint8_t velocity)
++{
++	if (channel >= NUM_CHANNELS) return;
++	if (velocity == 0) {
++		this->NoteOff(channel, note);
++		return;
++	}
++
++	float vel_norm = static_cast<float>(velocity) / 127.0f;
++	/* Musical velocity curve (slightly steeper than linear). */
++	float vel_gain = vel_norm * (0.35f + 0.65f * vel_norm);
++
++	Voice &v = this->AllocateVoice(channel, note);
++	if (channel == 9) {
++		this->TriggerPercussion(v, note, vel_gain * 0.75f);
++		return;
++	}
++
++	const ChannelState &ch = this->channels[channel];
++	Patch p = GetGmPatch(ch.program);
++	float sr = static_cast<float>(this->sample_rate);
++
++	v = Voice{};
++	v.active = true;
++	v.percussion = false;
++	v.channel = channel;
++	v.note = note;
++	v.age = ++this->voice_age_counter;
++
++	v.stage = EnvStage::Attack;
++	v.env = 0.0f;
++	v.attack_inc = 1.0f / std::max(1.0f, p.attack_s * sr);
++	v.decay_mul = ExpCoeff(p.decay_s, sr);
++	v.sustain_lvl = p.sustain;
++	v.release_mul = ExpCoeff(p.release_s, sr);
++
++	/* Scale FM brightness down gently for high notes so upper registers stay clean. */
++	float key_scale = Clamp(1.25f - static_cast<float>(note) * 0.0085f, 0.35f, 1.15f);
++	v.mod_env = 1.0f;
++	v.mod_decay_mul = std::exp(-p.mod_decay * this->inv_sample_rate);
++	v.mod_index = p.mod_index * key_scale * (0.45f + 0.55f * vel_norm);
++	v.feedback = p.feedback;
++	v.mod_ratio = p.mod_ratio;
++	v.detune = p.detune;
++	v.vibrato_depth = p.vibrato_depth;
++	v.base_freq = NoteToFreq(note, ch.pitch_bend_semitones);
++	v.velocity_gain = vel_gain * p.gain * 0.24f;
++}
++
++void VitaMidiSynth::NoteOff(uint8_t channel, uint8_t note)
++{
++	if (channel >= NUM_CHANNELS || channel == 9) return;
++	const bool hold = this->channels[channel].sustain;
++	for (auto &v : this->voices) {
++		if (v.active && !v.percussion && v.channel == channel && v.note == note && v.stage != EnvStage::Release) {
++			if (hold) {
++				v.sustained = true;
++			} else {
++				v.stage = EnvStage::Release;
++			}
++		}
++	}
++}
++
++void VitaMidiSynth::AllNotesOff(uint8_t channel, bool immediate)
++{
++	for (auto &v : this->voices) {
++		if (!v.active || v.channel != channel) continue;
++		if (immediate) {
++			v.active = false;
++			v.stage = EnvStage::Off;
++		} else {
++			v.sustained = false;
++			v.stage = EnvStage::Release;
++		}
++	}
++}
++
++void VitaMidiSynth::ControlChange(uint8_t channel, uint8_t cc, uint8_t value)
++{
++	if (channel >= NUM_CHANNELS) return;
++	ChannelState &ch = this->channels[channel];
++	switch (cc) {
++		case 1: /* Modulation wheel */
++			ch.mod_wheel = value;
++			break;
++		case 7: /* Channel volume */
++			ch.volume = value;
++			break;
++		case 10: /* Pan */
++			ch.pan = value;
++			break;
++		case 11: /* Expression */
++			ch.expression = value;
++			break;
++		case 64: { /* Sustain pedal */
++			bool new_sustain = (value >= 64);
++			if (ch.sustain && !new_sustain) {
++				for (auto &v : this->voices) {
++					if (v.active && v.channel == channel && v.sustained) {
++						v.sustained = false;
++						v.stage = EnvStage::Release;
++					}
++				}
++			}
++			ch.sustain = new_sustain;
++			break;
++		}
++		case 120: /* All Sound Off */
++			this->AllNotesOff(channel, true);
++			break;
++		case 121: /* Reset All Controllers */
++			ch.expression = 127;
++			ch.mod_wheel = 0;
++			ch.pitch_bend_semitones = 0.0f;
++			if (ch.sustain) {
++				ch.sustain = false;
++				for (auto &v : this->voices) {
++					if (v.active && v.channel == channel && v.sustained) {
++						v.sustained = false;
++						v.stage = EnvStage::Release;
++					}
++				}
++			}
++			break;
++		case 123: /* All Notes Off */
++			this->AllNotesOff(channel, false);
++			break;
++		default:
++			break;
++	}
++}
++
++void VitaMidiSynth::ProcessMidiBytes(const uint8_t *data, size_t len)
++{
++	size_t pos = 0;
++	while (pos < len) {
++		uint8_t b = data[pos];
++		if (b >= 0x80) {
++			if (b == 0xF0 || b == 0xF7) {
++				/* Skip SysEx message. */
++				pos++;
++				while (pos < len && data[pos] != 0xF7) pos++;
++				if (pos < len) pos++;
++				continue;
++			}
++			if (b >= 0xF8) {
++				/* System real-time message (1 byte). */
++				pos++;
++				continue;
++			}
++			if (b >= 0xF1) {
++				/* System common message. */
++				if (b == 0xF2) pos += 3;
++				else if (b == 0xF1 || b == 0xF3) pos += 2;
++				else pos += 1;
++				continue;
++			}
++			this->running_status = b;
++			pos++;
++		}
++
++		if (this->running_status < 0x80) {
++			pos++;
++			continue;
++		}
++
++		uint8_t status = this->running_status & 0xF0;
++		uint8_t ch = this->running_status & 0x0F;
++
++		switch (status) {
++			case 0x80:
++				if (pos + 1 >= len) return;
++				this->NoteOff(ch, data[pos] & 0x7F);
++				pos += 2;
++				break;
++			case 0x90:
++				if (pos + 1 >= len) return;
++				this->NoteOn(ch, data[pos] & 0x7F, data[pos + 1] & 0x7F);
++				pos += 2;
++				break;
++			case 0xA0: /* Polyphonic key pressure */
++				if (pos + 1 >= len) return;
++				pos += 2;
++				break;
++			case 0xB0:
++				if (pos + 1 >= len) return;
++				this->ControlChange(ch, data[pos] & 0x7F, data[pos + 1] & 0x7F);
++				pos += 2;
++				break;
++			case 0xC0:
++				if (pos >= len) return;
++				this->channels[ch].program = data[pos] & 0x7F;
++				pos += 1;
++				break;
++			case 0xD0: /* Channel pressure */
++				if (pos >= len) return;
++				pos += 1;
++				break;
++			case 0xE0: { /* Pitch bend */
++				if (pos + 1 >= len) return;
++				int raw = ((data[pos + 1] & 0x7F) << 7) | (data[pos] & 0x7F);
++				float bend = (static_cast<float>(raw - 8192) / 8192.0f) * 2.0f;
++				this->channels[ch].pitch_bend_semitones = bend;
++				for (auto &v : this->voices) {
++					if (v.active && !v.percussion && v.channel == ch) {
++						v.base_freq = NoteToFreq(v.note, bend);
++					}
++				}
++				pos += 2;
++				break;
++			}
++			default:
++				pos++;
++				break;
++		}
++	}
++}
++
++void VitaMidiSynth::AdvanceSequencer(int64_t target_us)
++{
++	if (!this->has_sequence) return;
++
++	while (this->next_block < this->sequence.blocks.size()) {
++		const auto &blk = this->sequence.blocks[this->next_block];
++		if (blk.realtime > target_us || blk.realtime > this->end_time_us) break;
++		this->running_status = 0;
++		this->ProcessMidiBytes(blk.data.data(), blk.data.size());
++		this->next_block++;
++	}
++
++	if (this->next_block >= this->sequence.blocks.size() || target_us > this->end_time_us) {
++		if (this->loop_sequence && !this->sequence.blocks.empty()) {
++			for (uint8_t ch = 0; ch < NUM_CHANNELS; ++ch) {
++				this->AllNotesOff(ch, false);
++			}
++			this->next_block = 0;
++			this->played_frames = 0;
++			this->start_time_us = 0;
++			this->play_time_us = 0;
++		}
++	}
++}
++
++void VitaMidiSynth::RenderChunk(int16_t *buffer, size_t frames)
++{
++	float mix_l[RENDER_SUBBLOCK];
++	float mix_r[RENDER_SUBBLOCK];
++	std::fill_n(mix_l, frames, 0.0f);
++	std::fill_n(mix_r, frames, 0.0f);
++
++	const float inv_sr = this->inv_sample_rate;
++	const float vib_inc = 5.5f * inv_sr;
++
++	for (auto &v : this->voices) {
++		if (!v.active) continue;
++
++		const ChannelState &ch = this->channels[v.channel];
++		float ch_gain = (static_cast<float>(ch.volume) * static_cast<float>(ch.expression)) * (1.0f / (127.0f * 127.0f));
++		float gain = v.velocity_gain * ch_gain;
++
++		/* Constant-power-like stereo pan from CC 10 (0..127). */
++		float pan = static_cast<float>(ch.pan) * (1.0f / 127.0f);
++		float gain_l = gain * (1.0f - pan * 0.55f);
++		float gain_r = gain * (0.45f + pan * 0.55f);
++
++		if (v.percussion) {
++			for (size_t i = 0; i < frames; ++i) {
++				v.env *= v.decay_mul;
++				if (v.env < 0.0008f) {
++					v.active = false;
++					break;
++				}
++				v.base_freq = v.pitch_end + (v.base_freq - v.pitch_end) * v.pitch_decay;
++				float step = v.base_freq * inv_sr;
++				v.carrier_phase += step;
++				if (v.carrier_phase >= 1.0f) v.carrier_phase -= std::floor(v.carrier_phase);
++
++				float tone = 0.0f;
++				if (v.tone_mix > 0.0f) {
++					if (v.mod_index > 0.0f) {
++						v.mod_phase += step * v.mod_ratio;
++						if (v.mod_phase >= 1.0f) v.mod_phase -= std::floor(v.mod_phase);
++						float mod = this->FastSin(v.mod_phase) * v.mod_index;
++						tone = this->FastSin(v.carrier_phase + mod * (1.0f / TWO_PI));
++					} else {
++						tone = this->FastSin(v.carrier_phase);
++					}
++				}
++
++				float noise = 0.0f;
++				if (v.noise_mix > 0.0f) {
++					float raw = this->NextNoise();
++					v.lp_state += v.lp_coeff * (raw - v.lp_state);
++					if (v.lp_coeff > 0.80f) {
++						/* High-pass metallic shimmer for hi-hats and cymbals. */
++						v.hp_state += 0.28f * (raw - v.hp_state);
++						noise = raw - v.hp_state;
++					} else {
++						noise = v.lp_state;
++					}
++				}
++
++				float sample = (tone * v.tone_mix + noise * v.noise_mix) * v.env;
++				mix_l[i] += sample * gain_l;
++				mix_r[i] += sample * gain_r;
++			}
++			continue;
++		}
++
++		float total_vib = v.vibrato_depth + static_cast<float>(ch.mod_wheel) * (0.35f / 127.0f);
++		float phase_inc = v.base_freq * inv_sr;
++		float mod_inc = phase_inc * v.mod_ratio;
++		float detune_inc = phase_inc * (1.0f + v.detune);
++
++		for (size_t i = 0; i < frames; ++i) {
++			/* Advance ADSR carrier envelope. */
++			switch (v.stage) {
++				case EnvStage::Attack:
++					v.env += v.attack_inc;
++					if (v.env >= 1.0f) {
++						v.env = 1.0f;
++						v.stage = EnvStage::Decay;
++					}
++					break;
++				case EnvStage::Decay:
++					v.env = v.sustain_lvl + (v.env - v.sustain_lvl) * v.decay_mul;
++					if (v.sustain_lvl <= 0.001f && v.env < 0.0008f) {
++						v.active = false;
++						v.stage = EnvStage::Off;
++					}
++					break;
++				case EnvStage::Sustain:
++					break;
++				case EnvStage::Release:
++					v.env *= v.release_mul;
++					if (v.env < 0.0008f) {
++						v.active = false;
++						v.stage = EnvStage::Off;
++					}
++					break;
++				default:
++					v.active = false;
++					break;
++			}
++			if (!v.active) break;
++
++			float step = phase_inc;
++			float mstep = mod_inc;
++			if (total_vib > 0.001f) {
++				v.vib_phase += vib_inc;
++				if (v.vib_phase >= 1.0f) v.vib_phase -= 1.0f;
++				float vib_mul = 1.0f + this->FastSin(v.vib_phase) * (total_vib * 0.05776f);
++				step *= vib_mul;
++				mstep *= vib_mul;
++			}
++
++			v.mod_env *= v.mod_decay_mul;
++			v.mod_phase += mstep;
++			if (v.mod_phase >= 1.0f) v.mod_phase -= std::floor(v.mod_phase);
++
++			float mod_sig = this->FastSin(v.mod_phase + v.last_mod * v.feedback);
++			v.last_mod = mod_sig;
++
++			v.carrier_phase += step;
++			if (v.carrier_phase >= 1.0f) v.carrier_phase -= std::floor(v.carrier_phase);
++
++			float fm_offset = mod_sig * (v.mod_index * v.mod_env) * (1.0f / TWO_PI);
++			float sample = this->FastSin(v.carrier_phase + fm_offset);
++
++			if (v.detune > 0.0f) {
++				v.carrier_phase2 += detune_inc;
++				if (v.carrier_phase2 >= 1.0f) v.carrier_phase2 -= std::floor(v.carrier_phase2);
++				float sample2 = this->FastSin(v.carrier_phase2 + fm_offset * 0.7f);
++				mix_l[i] += (sample * 0.65f + sample2 * 0.35f) * v.env * gain_l;
++				mix_r[i] += (sample * 0.35f + sample2 * 0.65f) * v.env * gain_r;
++			} else {
++				float out = sample * v.env;
++				mix_l[i] += out * gain_l;
++				mix_r[i] += out * gain_r;
++			}
++		}
++	}
++
++	/* Light damped stereo comb reverb + soft limiter -> int16 output. */
++	const float mg = this->master_gain;
++	for (size_t i = 0; i < frames; ++i) {
++		float dl = this->reverb_l[this->reverb_pos_l];
++		float dr = this->reverb_r[this->reverb_pos_r];
++		this->reverb_lp_l += 0.35f * (dl - this->reverb_lp_l);
++		this->reverb_lp_r += 0.35f * (dr - this->reverb_lp_r);
++
++		this->reverb_l[this->reverb_pos_l] = mix_l[i] + this->reverb_lp_r * 0.26f;
++		this->reverb_r[this->reverb_pos_r] = mix_r[i] + this->reverb_lp_l * 0.26f;
++		if (++this->reverb_pos_l >= REVERB_LEN_L) this->reverb_pos_l = 0;
++		if (++this->reverb_pos_r >= REVERB_LEN_R) this->reverb_pos_r = 0;
++
++		float out_l = (mix_l[i] + this->reverb_lp_l * 0.16f) * mg;
++		float out_r = (mix_r[i] + this->reverb_lp_r * 0.16f) * mg;
++
++		/* Smooth soft-clip saturation so dense chords stay clean without harsh clipping. */
++		out_l = out_l / (1.0f + 0.32f * std::fabs(out_l));
++		out_r = out_r / (1.0f + 0.32f * std::fabs(out_r));
++
++		int32_t sl = static_cast<int32_t>(out_l * 26000.0f);
++		int32_t sr_val = static_cast<int32_t>(out_r * 26000.0f);
++		buffer[i * 2 + 0] = static_cast<int16_t>(Clamp(sl, -32767, 32767));
++		buffer[i * 2 + 1] = static_cast<int16_t>(Clamp(sr_val, -32767, 32767));
++	}
++}
++
++void VitaMidiSynth::Render(int16_t *buffer, size_t frames)
++{
++	size_t offset = 0;
++	while (offset < frames) {
++		size_t chunk = std::min(frames - offset, RENDER_SUBBLOCK);
++
++		if (this->has_sequence) {
++			if (this->next_block < this->sequence.blocks.size() && this->play_time_us <= this->end_time_us) {
++				this->AdvanceSequencer(this->play_time_us);
++				this->played_frames += chunk;
++				this->play_time_us = this->start_time_us + static_cast<int64_t>((this->played_frames * 1000000ULL) / this->sample_rate);
++			} else if (!this->loop_sequence && this->tail_frames_remaining > 0) {
++				this->tail_frames_remaining = (this->tail_frames_remaining > chunk) ? (this->tail_frames_remaining - static_cast<uint32_t>(chunk)) : 0;
++			}
++		}
++
++		this->RenderChunk(buffer + offset * 2, chunk);
++		offset += chunk;
++	}
++}
++
++std::optional<std::string_view> MusicDriver_Vita::Start(const StringList &)
++{
++	std::lock_guard<std::mutex> lock{_vita_midi_mutex};
++	uint32_t samplerate = MxSetMusicSource(RenderVitaMusicStream);
++	_vita_midi_synth.SetSampleRate(samplerate);
++	_vita_midi_synth.Reset();
++	_vita_midi_active = true;
++#ifdef __vita__
++	fmt::print(stderr, "[VITA] Music driver 'vita' ready (samplerate={} Hz)\n", samplerate);
++	fflush(stderr);
++#endif
++	return std::nullopt;
++}
++
++void MusicDriver_Vita::Stop()
++{
++	MxSetMusicSource(nullptr);
++	std::lock_guard<std::mutex> lock{_vita_midi_mutex};
++	_vita_midi_active = false;
++	_vita_midi_synth.Reset();
++}
++
++void MusicDriver_Vita::PlaySong(const MusicSongInfo &song)
++{
++	MidiFile midi;
++	if (!midi.LoadSong(song)) {
++		Debug(Facility::Driver, Severity::Warning, "Vita MIDI: failed to load song '{}'", song.filename);
++		return;
++	}
++
++	std::lock_guard<std::mutex> lock{_vita_midi_mutex};
++	_vita_midi_synth.LoadSequence(std::move(midi), song.loop,
++		song.override_start > 0 ? static_cast<uint32_t>(song.override_start) : 0,
++		song.override_end > 0 ? static_cast<uint32_t>(song.override_end) : 0);
++}
++
++void MusicDriver_Vita::StopSong()
++{
++	std::lock_guard<std::mutex> lock{_vita_midi_mutex};
++	_vita_midi_synth.StopSequence();
++}
++
++bool MusicDriver_Vita::IsSongPlaying()
++{
++	std::lock_guard<std::mutex> lock{_vita_midi_mutex};
++	return _vita_midi_synth.IsPlaying();
++}
++
++void MusicDriver_Vita::SetVolume(uint8_t vol)
++{
++	std::lock_guard<std::mutex> lock{_vita_midi_mutex};
++	_vita_midi_synth.SetMasterVolume(vol);
++}
+diff --git a/src/music/vita_m.h b/src/music/vita_m.h
+new file mode 100644
+index 0000000..506800f
+--- /dev/null
++++ b/src/music/vita_m.h
+@@ -0,0 +1,186 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file vita_m.h Built-in polyphonic General MIDI synthesizer music driver for PlayStation Vita. */
++
++#ifndef MUSIC_VITA_H
++#define MUSIC_VITA_H
++
++#include "music_driver.hpp"
++#include "midifile.hpp"
++#include <array>
++#include <cstdint>
++#include <vector>
++
++/**
++ * Self-contained 48-voice polyphonic 2-operator FM + percussion General MIDI synthesizer
++ * with sequencer for OpenTTD's MidiFile blocks (supports OpenMSX SMF and original TTD MPS MIDI).
++ */
++class VitaMidiSynth {
++public:
++	static constexpr size_t MAX_VOICES = 48;
++	static constexpr size_t NUM_CHANNELS = 16;
++
++	VitaMidiSynth();
++
++	void SetSampleRate(uint32_t sample_rate);
++	void SetMasterVolume(uint8_t vol);
++	void Reset();
++
++	/** Load a parsed MidiFile and begin playback from the start (or override_start tick). */
++	void LoadSequence(MidiFile &&file, bool loop, uint32_t override_start_tick = 0, uint32_t override_end_tick = 0);
++	void StopSequence();
++	bool IsPlaying() const;
++
++	/** Feed raw MIDI event bytes directly (useful for testing and MIDI dispatch). */
++	void ProcessMidiBytes(const uint8_t *data, size_t len);
++
++	/** Render stereo interleaved 16-bit signed PCM frames (adds into or writes buffer). */
++	void Render(int16_t *buffer, size_t frames);
++
++private:
++	struct Patch {
++		float mod_ratio;
++		float mod_index;
++		float mod_decay;     ///< Exponential decay rate (1/s) for modulator index
++		float feedback;      ///< Modulator self-feedback (0..0.45)
++		float attack_s;      ///< Carrier attack time (seconds)
++		float decay_s;       ///< Carrier decay time (seconds)
++		float sustain;       ///< Carrier sustain level (0..1)
++		float release_s;     ///< Carrier release time (seconds)
++		float vibrato_depth; ///< Subtle pitch vibrato (semitones)
++		float detune;        ///< Optional second-voice harmonic shimmer (0..0.008)
++		float gain;          ///< Preset trim gain
++	};
++
++	struct ChannelState {
++		uint8_t program = 0;
++		uint8_t volume = 100;
++		uint8_t expression = 127;
++		uint8_t pan = 64;
++		uint8_t mod_wheel = 0;
++		bool sustain = false;
++		float pitch_bend_semitones = 0.0f;
++	};
++
++	enum class EnvStage : uint8_t {
++		Off = 0,
++		Attack,
++		Decay,
++		Sustain,
++		Release,
++	};
++
++	struct Voice {
++		bool active = false;
++		bool percussion = false;
++		bool sustained = false;
++		uint8_t channel = 0;
++		uint8_t note = 0;
++		uint32_t age = 0;
++
++		EnvStage stage = EnvStage::Off;
++		float env = 0.0f;
++		float attack_inc = 0.0f;
++		float decay_mul = 1.0f;
++		float sustain_lvl = 0.0f;
++		float release_mul = 1.0f;
++
++		float mod_env = 0.0f;
++		float mod_decay_mul = 1.0f;
++		float mod_index = 0.0f;
++		float feedback = 0.0f;
++		float last_mod = 0.0f;
++
++		float base_freq = 440.0f;
++		float carrier_phase = 0.0f;
++		float carrier_phase2 = 0.0f;
++		float mod_phase = 0.0f;
++		float mod_ratio = 1.0f;
++		float detune = 0.0f;
++		float vibrato_depth = 0.0f;
++		float vib_phase = 0.0f;
++
++		/* Percussion-specific state */
++		float pitch_start = 0.0f;
++		float pitch_end = 0.0f;
++		float pitch_decay = 1.0f;
++		float tone_mix = 0.0f;
++		float noise_mix = 0.0f;
++		float lp_coeff = 0.5f;
++		float lp_state = 0.0f;
++		float hp_state = 0.0f;
++
++		float velocity_gain = 0.0f;
++	};
++
++	static constexpr size_t SIN_TABLE_SIZE = 2048;
++	static constexpr size_t REVERB_LEN_L = 1361;
++	static constexpr size_t REVERB_LEN_R = 1723;
++
++	std::array<float, SIN_TABLE_SIZE + 1> sin_table{};
++	std::array<ChannelState, NUM_CHANNELS> channels{};
++	std::array<Voice, MAX_VOICES> voices{};
++	std::array<float, REVERB_LEN_L> reverb_l{};
++	std::array<float, REVERB_LEN_R> reverb_r{};
++	size_t reverb_pos_l = 0;
++	size_t reverb_pos_r = 0;
++	float reverb_lp_l = 0.0f;
++	float reverb_lp_r = 0.0f;
++
++	MidiFile sequence{};
++	size_t next_block = 0;
++	uint64_t played_frames = 0;
++	int64_t start_time_us = 0;
++	int64_t play_time_us = 0;
++	int64_t end_time_us = 0;
++	bool has_sequence = false;
++	bool loop_sequence = false;
++	uint32_t tail_frames_remaining = 0;
++
++	uint32_t sample_rate = 48000;
++	float inv_sample_rate = 1.0f / 48000.0f;
++	float master_gain = 0.7f;
++	uint32_t voice_age_counter = 0;
++	uint32_t rng_state = 0x12345678u;
++	uint8_t running_status = 0;
++
++	float FastSin(float phase) const;
++	float NextNoise();
++	static Patch GetGmPatch(uint8_t program);
++
++	Voice &AllocateVoice(uint8_t channel, uint8_t note);
++	void NoteOn(uint8_t channel, uint8_t note, uint8_t velocity);
++	void NoteOff(uint8_t channel, uint8_t note);
++	void TriggerPercussion(Voice &v, uint8_t note, float vel_gain);
++	void ControlChange(uint8_t channel, uint8_t cc, uint8_t value);
++	void AllNotesOff(uint8_t channel, bool immediate);
++	void ResetChannels();
++	void AdvanceSequencer(int64_t target_us);
++	void RenderChunk(int16_t *buffer, size_t frames);
++};
++
++/** Music driver using the built-in Vita polyphonic General MIDI synthesizer. */
++class MusicDriver_Vita : public MusicDriver {
++public:
++	std::optional<std::string_view> Start(const StringList &param) override;
++	void Stop() override;
++	void PlaySong(const MusicSongInfo &song) override;
++	void StopSong() override;
++	bool IsSongPlaying() override;
++	void SetVolume(uint8_t vol) override;
++	std::string_view GetName() const override { return "vita"; }
++};
++
++/** Factory for the PS Vita MIDI music driver. */
++class FMusicDriver_Vita : public DriverFactoryBase {
++public:
++	FMusicDriver_Vita() : DriverFactoryBase(Driver::Type::Music, 5, "vita", "PS Vita Built-in MIDI Synth Driver") {}
++	std::unique_ptr<Driver> CreateInstance() const override { return std::make_unique<MusicDriver_Vita>(); }
++};
++
++#endif /* MUSIC_VITA_H */
 diff --git a/src/network/core/host.cpp b/src/network/core/host.cpp
 index 3a5a2ed..e14540d 100644
 --- a/src/network/core/host.cpp
@@ -4664,7 +6368,7 @@ index 98997eb..3dd544d 100644
  	NetworkAfterNewGRFScan();
  
 diff --git a/src/openttd.cpp b/src/openttd.cpp
-index f392064..4542ef3 100644
+index f392064..f1ccb98 100644
 --- a/src/openttd.cpp
 +++ b/src/openttd.cpp
 @@ -16,6 +16,7 @@
@@ -4675,15 +6379,16 @@ index f392064..4542ef3 100644
  #include "error.h"
  #include "error_func.h"
  #include "gui.h"
-@@ -55,6 +56,7 @@
+@@ -55,6 +56,8 @@
  #include "rail_gui.h"
  #include "core/backup_type.hpp"
  #include "hotkeys.h"
 +#include "controller.h"
++#include "vita_render_pool.h"
  #include "newgrf.h"
  #include "misc/getoptdata.h"
  #include "game/game.hpp"
-@@ -86,6 +88,15 @@
+@@ -86,6 +89,15 @@
  #	include <emscripten/html5.h>
  #endif
  
@@ -4699,7 +6404,15 @@ index f392064..4542ef3 100644
  #include "safeguards.h"
  
  void CallLandscapeTick();
-@@ -397,6 +408,7 @@ struct AfterNewGRFScan : NewGRFScanCallback {
+@@ -287,6 +299,7 @@ static void ShutdownGame()
+ 	if (_network_available) NetworkShutDown(); // Shut down the network and close any open connections
+ 
+ 	SocialIntegration::Shutdown();
++	VitaRenderPool::Get().Shutdown();
+ 	DriverFactoryBase::ShutdownDrivers();
+ 
+ 	UnInitWindowSystem();
+@@ -397,6 +410,7 @@ struct AfterNewGRFScan : NewGRFScanCallback {
  		AI::Uninitialize(true);
  		LoadFromHighScore();
  		LoadHotkeysFromConfig();
@@ -4707,7 +6420,7 @@ index f392064..4542ef3 100644
  		WindowDesc::LoadFromConfig();
  
  		/* We have loaded the config, so we may possibly save it. */
-@@ -443,6 +455,7 @@ void PostMainLoop()
+@@ -443,6 +457,7 @@ void PostMainLoop()
  	if (_save_config) {
  		SaveToConfig();
  		SaveHotkeysToConfig();
@@ -4715,7 +6428,7 @@ index f392064..4542ef3 100644
  		WindowDesc::SaveToConfig();
  		SaveToHighScore();
  	}
-@@ -655,6 +668,10 @@ int openttd_main(std::span<std::string_view> arguments)
+@@ -655,6 +670,10 @@ int openttd_main(std::span<std::string_view> arguments)
  
  	DeterminePaths(arguments[0], only_local_path);
  	TarScanner::DoScan(TarScanner::Mode::Baseset);
@@ -4726,7 +6439,7 @@ index f392064..4542ef3 100644
  
  	if (dedicated) Debug(Facility::Net, Severity::Notice, "Starting dedicated server, version {}", _openttd_revision);
  	if (_dedicated_forks && !dedicated) _dedicated_forks = false;
-@@ -683,14 +700,27 @@ int openttd_main(std::span<std::string_view> arguments)
+@@ -683,14 +702,27 @@ int openttd_main(std::span<std::string_view> arguments)
  
  	/* enumerate language files */
  	InitializeLanguagePacks();
@@ -4754,7 +6467,7 @@ index f392064..4542ef3 100644
  	bool valid_graphics_set;
  	if (!graphics_set.empty()) {
  		valid_graphics_set = BaseGraphics::SetSetByName(graphics_set);
-@@ -740,7 +770,15 @@ int openttd_main(std::span<std::string_view> arguments)
+@@ -740,7 +772,15 @@ int openttd_main(std::span<std::string_view> arguments)
  	}
  
  	if (videodriver.empty() && !_ini_videodriver.empty()) videodriver = _ini_videodriver;
@@ -4770,7 +6483,7 @@ index f392064..4542ef3 100644
  
  	InitializeSpriteSorter();
  
-@@ -783,17 +821,37 @@ int openttd_main(std::span<std::string_view> arguments)
+@@ -783,17 +823,37 @@ int openttd_main(std::span<std::string_view> arguments)
  	}
  
  	if (sounddriver.empty() && !_ini_sounddriver.empty()) sounddriver = _ini_sounddriver;
@@ -4808,7 +6521,7 @@ index f392064..4542ef3 100644
  	VideoDriver::GetInstance()->MainLoop();
  
  	PostMainLoop();
-@@ -1331,6 +1389,14 @@ void GameLoop()
+@@ -1331,6 +1391,14 @@ void GameLoop()
  		ScanNewGRFFiles(_request_newgrf_scan_callback);
  		_request_newgrf_scan = false;
  		_request_newgrf_scan_callback = nullptr;
@@ -7057,6 +8770,83 @@ index 7f2ed4d..09b42e4 100644
  	SDL_QuitSubSystem(SDL_INIT_AUDIO);
  	if (SDL_WasInit(SDL_INIT_EVERYTHING) == 0) {
  		SDL_Quit(); // If there's nothing left, quit SDL
+diff --git a/src/spritecache.cpp b/src/spritecache.cpp
+index d4d0aa6..2a164d0 100644
+--- a/src/spritecache.cpp
++++ b/src/spritecache.cpp
+@@ -891,6 +891,35 @@ void *GetRawSprite(SpriteID sprite, SpriteType type, SpriteAllocator *allocator,
+ 	}
+ }
+ 
++/**
++ * Lock-free read-only lookup of a sprite that was already pre-loaded on the main thread.
++ * Safe to invoke concurrently from banded viewport render workers without mutating LRU state.
++ * @param sprite Sprite ID to look up.
++ * @param type Expected sprite type.
++ * @return Cached sprite pointer, or fallback sprite pointer if not cached.
++ */
++const void *GetCachedRawSprite(SpriteID sprite, SpriteType type)
++{
++	assert(type != SpriteType::MapGen || IsMapgenSpriteID(sprite));
++	assert(type < SpriteType::Invalid);
++
++	if (!SpriteExists(sprite)) {
++		sprite = (type == SpriteType::Recolour) ? PALETTE_TO_DARK_BLUE : SPR_IMG_QUERY;
++	}
++
++	const SpriteCache *sc = GetSpriteCache(sprite);
++	if (sc->type == type && sc->ptr != nullptr) {
++		return static_cast<const void *>(sc->ptr.get());
++	}
++
++	SpriteID fallback = (type == SpriteType::Recolour) ? PALETTE_TO_DARK_BLUE : SPR_IMG_QUERY;
++	if (SpriteExists(fallback)) {
++		const SpriteCache *fb = GetSpriteCache(fallback);
++		if (fb->ptr != nullptr) return static_cast<const void *>(fb->ptr.get());
++	}
++	return nullptr;
++}
++
+ void GfxInitSpriteMem()
+ {
+ 	/* Reset the spritecache 'pool' */
+diff --git a/src/spritecache.h b/src/spritecache.h
+index dbb9404..109d9f6 100644
+--- a/src/spritecache.h
++++ b/src/spritecache.h
+@@ -26,6 +26,7 @@ protected:
+ };
+ 
+ void *GetRawSprite(SpriteID sprite, SpriteType type, SpriteAllocator *allocator = nullptr, SpriteEncoder *encoder = nullptr);
++const void *GetCachedRawSprite(SpriteID sprite, SpriteType type);
+ bool SpriteExists(SpriteID sprite);
+ 
+ SpriteType GetSpriteType(SpriteID sprite);
+@@ -41,12 +42,24 @@ inline const Sprite *GetSprite(SpriteID sprite, SpriteType type)
+ 	return (Sprite*)GetRawSprite(sprite, type);
+ }
+ 
++inline const Sprite *GetCachedSprite(SpriteID sprite, SpriteType type)
++{
++	assert(type != SpriteType::Recolour);
++	return static_cast<const Sprite *>(GetCachedRawSprite(sprite, type));
++}
++
+ inline const uint8_t *GetNonSprite(SpriteID sprite, SpriteType type)
+ {
+ 	assert(type == SpriteType::Recolour);
+ 	return (uint8_t*)GetRawSprite(sprite, type);
+ }
+ 
++inline const uint8_t *GetCachedNonSprite(SpriteID sprite, SpriteType type)
++{
++	assert(type == SpriteType::Recolour);
++	return static_cast<const uint8_t *>(GetCachedRawSprite(sprite, type));
++}
++
+ void GfxInitSpriteMem();
+ void GfxClearSpriteCache();
+ void GfxClearFontSpriteCache();
 diff --git a/src/stdafx.h b/src/stdafx.h
 index d125c64..7c0dbd2 100644
 --- a/src/stdafx.h
@@ -7160,7 +8950,7 @@ index 0fd8990..9cedc5f 100644
  	for (const auto &dir_entry : std::filesystem::directory_iterator(OTTD2FS(path), error_code)) {
  		if (!dir_entry.is_regular_file()) continue;
 diff --git a/src/tests/CMakeLists.txt b/src/tests/CMakeLists.txt
-index 32715c4..0ade437 100644
+index 32715c4..eb5c559 100644
 --- a/src/tests/CMakeLists.txt
 +++ b/src/tests/CMakeLists.txt
 @@ -1,6 +1,7 @@
@@ -7179,6 +8969,12 @@ index 32715c4..0ade437 100644
      string_builder.cpp
      string_consumer.cpp
      string_inplace.cpp
+@@ -20,4 +22,5 @@ add_test_files(
+     test_window_desc.cpp
+     tilearea.cpp
+     utf8.cpp
++    vita_perf_and_music.cpp
+ )
 diff --git a/src/tests/controller.cpp b/src/tests/controller.cpp
 new file mode 100644
 index 0000000..445ff69
@@ -7451,6 +9247,187 @@ index 0000000..41b0678
 +	CHECK(raf.AtEndOfFile());
 +	CHECK(raf.GetPos() == FILE_SIZE + 10);
 +}
+diff --git a/src/tests/vita_perf_and_music.cpp b/src/tests/vita_perf_and_music.cpp
+new file mode 100644
+index 0000000..1ec0a33
+--- /dev/null
++++ b/src/tests/vita_perf_and_music.cpp
+@@ -0,0 +1,175 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file vita_perf_and_music.cpp Tests for VitaMidiSynth, VitaRenderPool, and NEON 32bpp blitter paths. */
++
++#include "../stdafx.h"
++#include "../3rdparty/catch2/catch.hpp"
++
++#include "../music/vita_m.h"
++#include "../vita_render_pool.h"
++#include "../blitter/32bpp_anim.hpp"
++#include "../gfx_func.h"
++#include "../palette_func.h"
++#include "../table/sprites.h"
++
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <vector>
++
++#include "../safeguards.h"
++
++TEST_CASE("VitaMidiSynth renders melodic and percussion MIDI cleanly")
++{
++	VitaMidiSynth synth;
++	synth.SetSampleRate(48000);
++	synth.SetMasterVolume(127);
++
++	/* Trigger piano C4 + E4 + G4 chord on channel 0 and kick + hi-hat on channel 9. */
++	const uint8_t events[] = {
++		0xC0, 0x00,       // Program 0 (Piano) on ch 0
++		0x90, 60, 110,    // C4 Note On
++		0x90, 64, 100,    // E4 Note On
++		0x90, 67, 100,    // G4 Note On
++		0x99, 36, 120,    // Kick drum on ch 9
++		0x99, 42, 95,     // Closed hi-hat on ch 9
++	};
++	synth.ProcessMidiBytes(events, sizeof(events));
++
++	std::vector<int16_t> pcm(2048 * 2, 0);
++	synth.Render(pcm.data(), 2048);
++
++	int32_t peak = 0;
++	for (int16_t s : pcm) {
++		peak = std::max<int32_t>(peak, std::abs(static_cast<int32_t>(s)));
++	}
++	CHECK(peak > 1000);
++	CHECK(peak <= 32767);
++
++	/* Test sustain pedal + release + mute volume. */
++	const uint8_t sustain_and_off[] = {
++		0xB0, 64, 127,    // Sustain pedal down
++		0x80, 60, 0,      // Note off while sustained
++		0x80, 64, 0,
++		0x80, 67, 0,
++	};
++	synth.ProcessMidiBytes(sustain_and_off, sizeof(sustain_and_off));
++	synth.Render(pcm.data(), 1024);
++	int32_t sustained_peak = 0;
++	for (size_t i = 0; i < 1024 * 2; ++i) {
++		sustained_peak = std::max<int32_t>(sustained_peak, std::abs(static_cast<int32_t>(pcm[i])));
++	}
++	CHECK(sustained_peak > 200);
++
++	/* Volume 0 produces silence. */
++	synth.SetMasterVolume(0);
++	synth.Render(pcm.data(), 256);
++	for (size_t i = 0; i < 256 * 2; ++i) {
++		REQUIRE(pcm[i] == 0);
++	}
++}
++
++TEST_CASE("VitaMidiSynth plays a MidiFile sequence to completion")
++{
++	VitaMidiSynth synth;
++	synth.SetSampleRate(48000);
++	synth.SetMasterVolume(100);
++
++	MidiFile mf;
++	MidiFile::DataBlock b0(0);
++	b0.realtime = 0;
++	b0.data = { 0xC0, 56, 0x90, 69, 110 }; // Trumpet A4 On at t=0
++	MidiFile::DataBlock b1(100);
++	b1.realtime = 50000; // 50 ms
++	b1.data = { 0x80, 69, 0 }; // A4 Off at t=50ms
++	mf.blocks.push_back(std::move(b0));
++	mf.blocks.push_back(std::move(b1));
++
++	synth.LoadSequence(std::move(mf), false);
++	CHECK(synth.IsPlaying());
++
++	std::vector<int16_t> pcm(1024 * 2, 0);
++	int32_t max_sample = 0;
++	/* Advance ~1.2 seconds total (50ms song + 900ms tail). */
++	for (int iter = 0; iter < 60; ++iter) {
++		synth.Render(pcm.data(), 1024);
++		for (int16_t s : pcm) {
++			max_sample = std::max<int32_t>(max_sample, std::abs(static_cast<int32_t>(s)));
++		}
++	}
++	CHECK(max_sample > 500);
++	CHECK_FALSE(synth.IsPlaying());
++}
++
++TEST_CASE("VitaRenderPool executes disjoint bands across workers and shuts down cleanly")
++{
++	constexpr int HEIGHT = 300;
++	std::vector<int> row_hits(HEIGHT, 0);
++
++	for (int frame = 0; frame < 5; ++frame) {
++		VitaRenderPool::Get().RunParallel(3, [&](uint32_t band, uint32_t total) {
++			int y0 = (HEIGHT * static_cast<int>(band)) / static_cast<int>(total);
++			int y1 = (HEIGHT * static_cast<int>(band + 1)) / static_cast<int>(total);
++			for (int y = y0; y < y1; ++y) {
++				row_hits[y]++;
++			}
++		});
++	}
++
++	for (int y = 0; y < HEIGHT; ++y) {
++		REQUIRE(row_hits[y] == 5);
++	}
++
++	/* Verify nested/re-entrant call falls back safely without deadlocking. */
++	int nested_called = 0;
++	VitaRenderPool::Get().RunParallel(3, [&](uint32_t band, uint32_t) {
++		if (band == 0) {
++			VitaRenderPool::Get().RunParallel(3, [&](uint32_t, uint32_t) {
++				nested_called++;
++			});
++		}
++	});
++	CHECK(nested_called == 1);
++
++	VitaRenderPool::Get().Shutdown();
++}
++
++TEST_CASE("Blitter_32bppAnim NEON DrawRect and DrawColourMappingRect match scalar exactness")
++{
++	constexpr int W = 35; // intentionally non-multiple of 4 to test SIMD + scalar tail
++	constexpr int H = 8;
++
++	std::vector<Colour> fb(W * H, Colour(0, 0, 0));
++	DrawPixelInfo saved_screen = _screen;
++	bool saved_disable_anim = _screen_disable_anim;
++
++	_screen.dst_ptr = fb.data();
++	_screen.width = W;
++	_screen.height = H;
++	_screen.pitch = W;
++	_screen_disable_anim = false;
++
++	_cur_palette.palette[10] = Colour(120, 200, 80);
++
++	Blitter_32bppAnim blitter;
++	blitter.PostResize();
++	blitter.DrawRect(fb.data(), W, H, PixelColour{10});
++
++	for (const Colour &c : fb) {
++		REQUIRE(c == Colour(120, 200, 80));
++	}
++
++	blitter.DrawColourMappingRect(fb.data(), W, H, PALETTE_TO_TRANSPARENT);
++	const Colour expected = Blitter_32bppBase::MakeTransparent(Colour(120, 200, 80), 154);
++	for (const Colour &c : fb) {
++		REQUIRE(c == expected);
++	}
++
++	_screen = saved_screen;
++	_screen_disable_anim = saved_disable_anim;
++}
 diff --git a/src/toolbar_gui.cpp b/src/toolbar_gui.cpp
 index 2fde868..cf2ce9f 100644
 --- a/src/toolbar_gui.cpp
@@ -7488,7 +9465,7 @@ index 2fde868..cf2ce9f 100644
  		case OptionMenuEntries::GameScriptSettings: ShowGSConfigWindow(); return CallBackFunction::None;
  		case OptionMenuEntries::NewGRFSettings: ShowNewGRFSettings(!_networking && _settings_client.gui.UserIsAllowedToChangeNewGRFs(), true, true, _grfconfig); return CallBackFunction::None;
 diff --git a/src/video/sdl2_default_v.cpp b/src/video/sdl2_default_v.cpp
-index 7dcde41..ad0a409 100644
+index 7dcde41..af1b09a 100644
 --- a/src/video/sdl2_default_v.cpp
 +++ b/src/video/sdl2_default_v.cpp
 @@ -24,6 +24,10 @@
@@ -7502,18 +9479,22 @@ index 7dcde41..ad0a409 100644
  #ifdef __EMSCRIPTEN__
  #	include <emscripten.h>
  #	include <emscripten/html5.h>
-@@ -37,6 +41,10 @@ static SDL_Surface *_sdl_surface; ///< The surface to draw on/to.
+@@ -37,6 +41,14 @@ static SDL_Surface *_sdl_surface; ///< The surface to draw on/to.
  static SDL_Surface *_sdl_rgb_surface; ///< Optional surface to use for blitting all changes at once.
  static SDL_Surface *_sdl_real_surface; ///< The actual surface of the screen.
  static SDL_Palette *_sdl_palette; ///< The palette mapping.
 +#ifdef __vita__
++static constexpr int VITA_TEX_SLOTS = 3; ///< Matches SDL2 VITA_GXM 3-deep sceGxmDisplayQueue to avoid GPU upload stalls.
 +static SDL_Renderer *_vita_renderer; ///< Hardware sceGxm renderer for native 32-bit ABGR8888 presentation.
-+static SDL_Texture *_vita_texture; ///< Streaming ABGR8888 texture matching OpenTTD's ColourRGBA layout.
++static SDL_Texture *_vita_textures[VITA_TEX_SLOTS]; ///< Ping-pong streaming ABGR8888 textures matching OpenTTD's ColourRGBA layout.
++static Rect _vita_tex_pending_dirty[VITA_TEX_SLOTS]; ///< Accumulated dirty rects not yet uploaded to each texture slot.
++static int _vita_tex_count = 0;
++static int _vita_tex_idx = 0;
 +#endif
  
  /**
   * Update the dirty palette colours.
-@@ -69,7 +77,7 @@ void VideoDriver_SDL_Default::MakePalette()
+@@ -69,7 +81,7 @@ void VideoDriver_SDL_Default::MakePalette()
  	CopyPalette(this->local_palette, true);
  	this->UpdatePalette();
  
@@ -7522,7 +9503,7 @@ index 7dcde41..ad0a409 100644
  		/* When using a shadow surface, also set our palette on the real screen. This lets SDL
  		 * allocate as many colours (or approximations) as
  		 * possible, instead of using only the default SDL
-@@ -122,12 +130,35 @@ void VideoDriver_SDL_Default::Paint()
+@@ -122,12 +134,54 @@ void VideoDriver_SDL_Default::Paint()
  		this->local_palette.count_dirty = 0;
  	}
  
@@ -7546,9 +9527,28 @@ index 7dcde41..ad0a409 100644
 +	if (_sdl_surface != _sdl_rgb_surface) {
 +		SDL_BlitSurface(_sdl_surface, &r, _sdl_rgb_surface, &r);
 +	}
-+	const uint8_t *src = static_cast<const uint8_t *>(_sdl_rgb_surface->pixels) + r.y * _sdl_rgb_surface->pitch + r.x * 4;
-+	SDL_UpdateTexture(_vita_texture, &r, src, _sdl_rgb_surface->pitch);
-+	SDL_RenderCopy(_vita_renderer, _vita_texture, nullptr, nullptr);
++
++	const Rect cur_dirty = { left, top, right, bottom };
++	for (int i = 0; i < _vita_tex_count; ++i) {
++		_vita_tex_pending_dirty[i] = BoundingRect(_vita_tex_pending_dirty[i], cur_dirty);
++	}
++
++	const int idx = _vita_tex_idx;
++	_vita_tex_idx = (_vita_tex_idx + 1) % _vita_tex_count;
++
++	Rect upload = _vita_tex_pending_dirty[idx];
++	_vita_tex_pending_dirty[idx] = {};
++
++	const int u_left = Clamp(upload.left, 0, _sdl_rgb_surface->w);
++	const int u_top = Clamp(upload.top, 0, _sdl_rgb_surface->h);
++	const int u_right = Clamp(upload.right, u_left, _sdl_rgb_surface->w);
++	const int u_bottom = Clamp(upload.bottom, u_top, _sdl_rgb_surface->h);
++	if (u_left < u_right && u_top < u_bottom) {
++		SDL_Rect ur = { u_left, u_top, u_right - u_left, u_bottom - u_top };
++		const uint8_t *src = static_cast<const uint8_t *>(_sdl_rgb_surface->pixels) + ur.y * _sdl_rgb_surface->pitch + ur.x * 4;
++		SDL_UpdateTexture(_vita_textures[idx], &ur, src, _sdl_rgb_surface->pitch);
++	}
++	SDL_RenderCopy(_vita_renderer, _vita_textures[idx], nullptr, nullptr);
 +	SDL_RenderPresent(_vita_renderer);
 +#else
  	if (_sdl_surface != _sdl_real_surface) {
@@ -7559,7 +9559,7 @@ index 7dcde41..ad0a409 100644
  
  	this->dirty_rect = {};
  }
-@@ -136,6 +167,61 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
+@@ -136,6 +190,74 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
  {
  	int bpp = BlitterFactory::GetCurrentBlitter()->GetScreenDepth();
  
@@ -7591,15 +9591,28 @@ index 7dcde41..ad0a409 100644
 +	}
 +	_sdl_real_surface = nullptr;
 +
-+	if (_vita_texture != nullptr) {
-+		SDL_DestroyTexture(_vita_texture);
-+		_vita_texture = nullptr;
++	for (int i = 0; i < VITA_TEX_SLOTS; ++i) {
++		if (_vita_textures[i] != nullptr) {
++			SDL_DestroyTexture(_vita_textures[i]);
++			_vita_textures[i] = nullptr;
++		}
++		_vita_tex_pending_dirty[i] = {};
 +	}
++	_vita_tex_count = 0;
++	_vita_tex_idx = 0;
 +
-+	_vita_texture = SDL_CreateTexture(_vita_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, w, h);
-+	if (_vita_texture == nullptr) UserError("SDL2: Couldn't create Vita ABGR8888 texture: {}", SDL_GetError());
-+	SDL_SetTextureBlendMode(_vita_texture, SDL_BLENDMODE_NONE);
-+	SDL_SetTextureScaleMode(_vita_texture, SDL_ScaleModeNearest);
++	for (int i = 0; i < VITA_TEX_SLOTS; ++i) {
++		SDL_Texture *tex = SDL_CreateTexture(_vita_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, w, h);
++		if (tex == nullptr) {
++			if (i == 0) UserError("SDL2: Couldn't create Vita ABGR8888 texture: {}", SDL_GetError());
++			break;
++		}
++		SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
++		SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
++		_vita_textures[i] = tex;
++		_vita_tex_pending_dirty[i] = { 0, 0, w, h };
++		_vita_tex_count = i + 1;
++	}
 +
 +	_sdl_rgb_surface = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ABGR8888);
 +	if (_sdl_rgb_surface == nullptr) UserError("SDL2: Couldn't allocate Vita 32bpp backing surface: {}", SDL_GetError());
@@ -7614,14 +9627,14 @@ index 7dcde41..ad0a409 100644
 +
 +	SDL_RendererInfo rinfo{};
 +	SDL_GetRendererInfo(_vita_renderer, &rinfo);
-+	fmt::print(stderr, "[VITA] SDL2 renderer='{}' {}x{} bpp={} pitch={}\n",
-+		rinfo.name != nullptr ? rinfo.name : "unknown", _sdl_surface->w, _sdl_surface->h, bpp, _sdl_surface->pitch);
++	fmt::print(stderr, "[VITA] SDL2 renderer='{}' {}x{} bpp={} pitch={} tex_slots={}\n",
++		rinfo.name != nullptr ? rinfo.name : "unknown", _sdl_surface->w, _sdl_surface->h, bpp, _sdl_surface->pitch, _vita_tex_count);
 +	fflush(stderr);
 +#else
  	_sdl_real_surface = SDL_GetWindowSurface(this->sdl_window);
  	if (_sdl_real_surface == nullptr) UserError("SDL2: Couldn't get window surface: {}", SDL_GetError());
  
-@@ -155,6 +241,7 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
+@@ -155,6 +277,7 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
  	} else {
  		_sdl_surface = _sdl_real_surface;
  	}
@@ -7629,7 +9642,7 @@ index 7dcde41..ad0a409 100644
  
  	/* X11 doesn't appreciate it if we invalidate areas outside the window
  	 * if shared memory is enabled (read: it crashes). So, as we might have
-@@ -173,6 +260,39 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
+@@ -173,6 +296,44 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
  	return true;
  }
  
@@ -7652,10 +9665,15 @@ index 7dcde41..ad0a409 100644
 +		_sdl_palette = nullptr;
 +	}
 +
-+	if (_vita_texture != nullptr) {
-+		SDL_DestroyTexture(_vita_texture);
-+		_vita_texture = nullptr;
++	for (int i = 0; i < VITA_TEX_SLOTS; ++i) {
++		if (_vita_textures[i] != nullptr) {
++			SDL_DestroyTexture(_vita_textures[i]);
++			_vita_textures[i] = nullptr;
++		}
++		_vita_tex_pending_dirty[i] = {};
 +	}
++	_vita_tex_count = 0;
++	_vita_tex_idx = 0;
 +
 +	if (_vita_renderer != nullptr) {
 +		SDL_DestroyRenderer(_vita_renderer);
@@ -7889,18 +9907,22 @@ index 6d22d63..7c08fec 100644
  
  #endif /* VIDEO_SDL_H */
 diff --git a/src/viewport.cpp b/src/viewport.cpp
-index 1ef83d7..b37fcae 100644
+index 1ef83d7..605817c 100644
 --- a/src/viewport.cpp
 +++ b/src/viewport.cpp
-@@ -82,6 +82,7 @@
+@@ -82,6 +82,11 @@
  #include "window_func.h"
  #include "tilehighlight_func.h"
  #include "window_gui.h"
 +#include "controller.h"
++#include "vita_render_pool.h"
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++#include <arm_neon.h>
++#endif
  #include "linkgraph/linkgraph_gui.h"
  #include "viewport_kdtree.h"
  #include "town_kdtree.h"
-@@ -279,6 +280,9 @@ static void DoSetViewportPosition(Window::IteratorToFront it, int left, int top,
+@@ -279,6 +284,9 @@ static void DoSetViewportPosition(Window::IteratorToFront it, int left, int top,
  {
  	for (; !it.IsEnd(); ++it) {
  		const Window *w = *it;
@@ -7910,7 +9932,7 @@ index 1ef83d7..b37fcae 100644
  		if (left + width > w->left &&
  				w->left + w->width > left &&
  				top + height > w->top &&
-@@ -308,6 +312,10 @@ static void DoSetViewportPosition(Window::IteratorToFront it, int left, int top,
+@@ -308,6 +316,10 @@ static void DoSetViewportPosition(Window::IteratorToFront it, int left, int top,
  				return;
  			}
  
@@ -7921,6 +9943,324 @@ index 1ef83d7..b37fcae 100644
  			return;
  		}
  	}
+@@ -1655,6 +1667,13 @@ static void ViewportSortParentSprites(ParentSpriteToSortVector *psdv)
+ 		auto ssum = std::max(s->xmax, s->xmin) + std::max(s->ymax, s->ymin);
+ 		auto prev = sprite_list.before_begin();
+ 		auto x = sprite_list.begin();
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++		static constexpr uint32_t MASK_XYZ[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0u };
++		const uint32x4_t mask_xyz = vld1q_u32(MASK_XYZ);
++		const int32x4_t s_max_v = vld1q_s32(&s->xmax);
++		const int32x4_t s_min_v = vld1q_s32(&s->xmin);
++		const int32_t s_center = s->xmin + s->xmax + s->ymin + s->ymax + s->zmin + s->zmax;
++#endif
+ 		while (x != sprite_list.end() && x->first <= ssum) {
+ 			auto p = x->second;
+ 			if (p == s) {
+@@ -1666,6 +1685,19 @@ static void ViewportSortParentSprites(ParentSpriteToSortVector *psdv)
+ 			auto p_prev = prev;
+ 			prev = x++;
+ 
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++			int32x4_t p_min_v = vld1q_s32(&p->xmin);
++			uint64x2_t r1_64 = vreinterpretq_u64_u32(vandq_u32(vcltq_s32(s_max_v, p_min_v), mask_xyz));
++			if (vget_lane_u64(vorr_u64(vget_low_u64(r1_64), vget_high_u64(r1_64)), 0) != 0) continue;
++
++			int32x4_t p_max_v = vld1q_s32(&p->xmax);
++			uint64x2_t r2_64 = vreinterpretq_u64_u32(vandq_u32(vcltq_s32(p_max_v, s_min_v), mask_xyz));
++			if (vget_lane_u64(vorr_u64(vget_low_u64(r2_64), vget_high_u64(r2_64)), 0) == 0) {
++				if (s_center <= p->xmin + p->xmax + p->ymin + p->ymax + p->zmin + p->zmax) {
++					continue;
++				}
++			}
++#else
+ 			if (s->xmax < p->xmin || s->ymax < p->ymin || s->zmax < p->zmin) continue;
+ 			if (s->xmin <= p->xmax && // overlap in X?
+ 					s->ymin <= p->ymax && // overlap in Y?
+@@ -1675,6 +1707,7 @@ static void ViewportSortParentSprites(ParentSpriteToSortVector *psdv)
+ 					continue;
+ 				}
+ 			}
++#endif
+ 			preceding.push_back(p);
+ 			preceding_prev = p_prev;
+ 		}
+@@ -1838,14 +1871,70 @@ void ViewportDoDraw(const Viewport &vp, int left, int top, int right, int bottom
+ 
+ 	DrawTextEffects(&_vd.dpi);
+ 
+-	if (!_vd.tile_sprites_to_draw.empty()) ViewportDrawTileSprites(&_vd.tile_sprites_to_draw);
+-
+ 	for (auto &psd : _vd.parent_sprites_to_draw) {
+ 		_vd.parent_sprites_to_sort.push_back(&psd);
+ 	}
+ 
+ 	_vp_sprite_sorter(&_vd.parent_sprites_to_sort);
+-	ViewportDrawParentSprites(&_vd.parent_sprites_to_sort, &_vd.child_screen_sprites_to_draw);
++
++	const int unscaled_height = UnScaleByZoom(_vd.dpi.height, _vd.dpi.zoom);
++	const size_t total_sprites = _vd.tile_sprites_to_draw.size() + _vd.parent_sprites_to_sort.size();
++	if (!IsViewportSpritePickerActive() && unscaled_height >= 96 && total_sprites >= 64) {
++		/* Preload and LRU-touch all visible sprites on the main thread so the 3 render cores
++		 * execute completely lock-free on disjoint horizontal scanline bands. */
++		PreloadSpriteViewport(SPR_IMG_QUERY, PALETTE_TO_DARK_BLUE);
++		for (const TileSpriteToDraw &ts : _vd.tile_sprites_to_draw) {
++			PreloadSpriteViewport(ts.image, ts.pal);
++		}
++		for (const ParentSpriteToDraw *ps : _vd.parent_sprites_to_sort) {
++			if (ps->image != SPR_EMPTY_BOUNDING_BOX) PreloadSpriteViewport(ps->image, ps->pal);
++			int child_idx = ps->first_child;
++			while (child_idx >= 0) {
++				const ChildScreenSpriteToDraw *cs = &_vd.child_screen_sprites_to_draw[child_idx];
++				child_idx = cs->next;
++				PreloadSpriteViewport(cs->image, cs->pal);
++			}
++		}
++
++		Blitter *blitter = BlitterFactory::GetCurrentBlitter();
++		const DrawPixelInfo base_dpi = _vd.dpi;
++		const TileSpriteToDrawVector &tiles = _vd.tile_sprites_to_draw;
++		const ParentSpriteToSortVector &parents = _vd.parent_sprites_to_sort;
++		const ChildScreenSpriteToDrawVector &children = _vd.child_screen_sprites_to_draw;
++
++		VitaRenderPool::Get().RunParallel(VitaRenderPool::MAX_BANDS, [&](uint32_t band, uint32_t total_bands) {
++			const int y0 = (unscaled_height * static_cast<int>(band)) / static_cast<int>(total_bands);
++			const int y1 = (unscaled_height * static_cast<int>(band + 1)) / static_cast<int>(total_bands);
++			if (y0 >= y1) return;
++
++			DrawPixelInfo band_dpi = base_dpi;
++			band_dpi.top = base_dpi.top + ScaleByZoom(y0, base_dpi.zoom);
++			band_dpi.height = ScaleByZoom(y1 - y0, base_dpi.zoom);
++			band_dpi.dst_ptr = blitter->MoveTo(base_dpi.dst_ptr, 0, y0);
++
++			for (const TileSpriteToDraw &ts : tiles) {
++				DrawSpriteViewportToDpi(ts.image, ts.pal, ts.x, ts.y, ts.sub, &band_dpi);
++			}
++			for (const ParentSpriteToDraw *ps : parents) {
++				if (ps->image != SPR_EMPTY_BOUNDING_BOX) {
++					DrawSpriteViewportToDpi(ps->image, ps->pal, ps->x, ps->y, ps->sub, &band_dpi);
++				}
++				int child_idx = ps->first_child;
++				while (child_idx >= 0) {
++					const ChildScreenSpriteToDraw *cs = &children[child_idx];
++					child_idx = cs->next;
++					if (cs->relative) {
++						DrawSpriteViewportToDpi(cs->image, cs->pal, ps->left + cs->x, ps->top + cs->y, cs->sub, &band_dpi);
++					} else {
++						DrawSpriteViewportToDpi(cs->image, cs->pal, ps->x + cs->x, ps->y + cs->y, cs->sub, &band_dpi);
++					}
++				}
++			}
++		});
++	} else {
++		if (!_vd.tile_sprites_to_draw.empty()) ViewportDrawTileSprites(&_vd.tile_sprites_to_draw);
++		ViewportDrawParentSprites(&_vd.parent_sprites_to_sort, &_vd.child_screen_sprites_to_draw);
++	}
+ 
+ 	if (_draw_bounding_boxes) ViewportDrawBoundingBoxes(&_vd.parent_sprites_to_sort);
+ 	if (_draw_dirty_blocks) ViewportDrawDirtyBlocks();
+diff --git a/src/vita_render_pool.cpp b/src/vita_render_pool.cpp
+new file mode 100644
+index 0000000..3a6ad25
+--- /dev/null
++++ b/src/vita_render_pool.cpp
+@@ -0,0 +1,132 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file vita_render_pool.cpp Persistent multi-core render worker pool implementation. */
++
++#include "stdafx.h"
++#include "vita_render_pool.h"
++#include "thread.h"
++
++#include <algorithm>
++
++#include "safeguards.h"
++
++namespace {
++thread_local bool _in_render_pool_task = false;
++}
++
++VitaRenderPool &VitaRenderPool::Get()
++{
++	static VitaRenderPool instance;
++	return instance;
++}
++
++VitaRenderPool::~VitaRenderPool()
++{
++	this->Shutdown();
++}
++
++void VitaRenderPool::EnsureStartedLocked()
++{
++	if (this->started) return;
++	this->started = true;
++	this->stopping = false;
++
++	const uint32_t num_workers = MAX_BANDS - 1;
++	this->workers.reserve(num_workers);
++	for (uint32_t i = 0; i < num_workers; ++i) {
++		uint32_t band = i + 1;
++		std::thread t;
++		if (StartNewThread(&t, "ottd:render", [this, band]() { this->WorkerLoop(band); })) {
++			this->workers.push_back(std::move(t));
++		}
++	}
++}
++
++void VitaRenderPool::WorkerLoop(uint32_t band_index)
++{
++	uint64_t my_gen = 0;
++	for (;;) {
++		uint32_t total = 1;
++		const std::function<void(uint32_t, uint32_t)> *fn_ptr = nullptr;
++		{
++			std::unique_lock<std::mutex> lock(this->mutex);
++			this->cv_work.wait(lock, [&]() { return this->stopping || this->generation != my_gen; });
++			if (this->stopping) return;
++			my_gen = this->generation;
++			total = this->active_bands;
++			fn_ptr = this->current_task;
++		}
++
++		if (band_index < total && fn_ptr != nullptr) {
++			_in_render_pool_task = true;
++			(*fn_ptr)(band_index, total);
++			_in_render_pool_task = false;
++
++			std::lock_guard<std::mutex> lock(this->mutex);
++			if (--this->remaining == 0) {
++				this->cv_done.notify_one();
++			}
++		}
++	}
++}
++
++void VitaRenderPool::RunParallel(uint32_t band_count, const std::function<void(uint32_t, uint32_t)> &fn)
++{
++	if (_in_render_pool_task || band_count <= 1) {
++		fn(0, 1);
++		return;
++	}
++
++	uint32_t clamped = std::min<uint32_t>(band_count, MAX_BANDS);
++	uint32_t worker_bands = 0;
++	{
++		std::lock_guard<std::mutex> lock(this->mutex);
++		this->EnsureStartedLocked();
++		if (this->workers.empty()) {
++			worker_bands = 0;
++		} else {
++			worker_bands = std::min<uint32_t>(clamped - 1, static_cast<uint32_t>(this->workers.size()));
++			this->current_task = &fn;
++			this->active_bands = worker_bands + 1;
++			this->remaining = worker_bands;
++			this->generation++;
++		}
++	}
++
++	if (worker_bands == 0) {
++		for (uint32_t i = 0; i < clamped; ++i) fn(i, clamped);
++		return;
++	}
++
++	this->cv_work.notify_all();
++
++	_in_render_pool_task = true;
++	fn(0, worker_bands + 1);
++	_in_render_pool_task = false;
++
++	std::unique_lock<std::mutex> lock(this->mutex);
++	this->cv_done.wait(lock, [&]() { return this->remaining == 0; });
++	this->current_task = nullptr;
++}
++
++void VitaRenderPool::Shutdown()
++{
++	std::vector<std::thread> to_join;
++	{
++		std::lock_guard<std::mutex> lock(this->mutex);
++		if (!this->started) return;
++		this->stopping = true;
++		to_join = std::move(this->workers);
++		this->workers.clear();
++		this->started = false;
++	}
++	this->cv_work.notify_all();
++	for (auto &t : to_join) {
++		if (t.joinable()) t.join();
++	}
++}
+diff --git a/src/vita_render_pool.h b/src/vita_render_pool.h
+new file mode 100644
+index 0000000..b6b00e0
+--- /dev/null
++++ b/src/vita_render_pool.h
+@@ -0,0 +1,58 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file vita_render_pool.h Persistent multi-core render worker pool for banded rendering & palette animation. */
++
++#ifndef VITA_RENDER_POOL_H
++#define VITA_RENDER_POOL_H
++
++#include <condition_variable>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++/**
++ * Lightweight 3-core barrier worker pool (caller + 2 persistent worker threads).
++ * Used to parallelize read-only viewport rasterization and PaletteAnimate across all 3 PS Vita user cores
++ * without per-frame thread creation overhead or spinlock battery drain.
++ */
++class VitaRenderPool {
++public:
++	static constexpr uint32_t MAX_BANDS = 3;
++
++	static VitaRenderPool &Get();
++
++	/** Execute fn(band_index, band_count) across up to MAX_BANDS threads including caller. */
++	void RunParallel(uint32_t band_count, const std::function<void(uint32_t, uint32_t)> &fn);
++
++	/** Stop and join all worker threads cleanly before shutdown. */
++	void Shutdown();
++
++private:
++	VitaRenderPool() = default;
++	~VitaRenderPool();
++	VitaRenderPool(const VitaRenderPool &) = delete;
++	VitaRenderPool &operator=(const VitaRenderPool &) = delete;
++
++	void EnsureStartedLocked();
++	void WorkerLoop(uint32_t band_index);
++
++	std::mutex mutex;
++	std::condition_variable cv_work;
++	std::condition_variable cv_done;
++	std::vector<std::thread> workers;
++	const std::function<void(uint32_t, uint32_t)> *current_task = nullptr;
++	uint64_t generation = 0;
++	uint32_t active_bands = 1;
++	uint32_t remaining = 0;
++	bool started = false;
++	bool stopping = false;
++};
++
++#endif /* VITA_RENDER_POOL_H */
 diff --git a/src/widgets/CMakeLists.txt b/src/widgets/CMakeLists.txt
 index a69f7e7..5c5c96c 100644
 --- a/src/widgets/CMakeLists.txt
