@@ -278,7 +278,7 @@ index 6005a8c..09e8cf1 100644
      cpu.h
      crashlog.cpp
 diff --git a/src/blitter/32bpp_anim.cpp b/src/blitter/32bpp_anim.cpp
-index 9fb5e89..762350a 100644
+index 9fb5e89..e977398 100644
 --- a/src/blitter/32bpp_anim.cpp
 +++ b/src/blitter/32bpp_anim.cpp
 @@ -10,13 +10,77 @@
@@ -591,7 +591,7 @@ index 9fb5e89..762350a 100644
 -				/* Update this pixel */
 -				*dst = AdjustBrightness(LookupColourInPalette(colour), GB(value, 8, 8));
 +	const int height = this->anim_buf_height;
-+	if (width <= 0 || height <= 0) return;
++	if (this->anim_buf == nullptr || width <= 0 || height <= 0) return;
 +
 +	struct BandDirty {
 +		int min_x;
@@ -9518,21 +9518,22 @@ index 2fde868..cf2ce9f 100644
  		case OptionMenuEntries::GameScriptSettings: ShowGSConfigWindow(); return CallBackFunction::None;
  		case OptionMenuEntries::NewGRFSettings: ShowNewGRFSettings(!_networking && _settings_client.gui.UserIsAllowedToChangeNewGRFs(), true, true, _grfconfig); return CallBackFunction::None;
 diff --git a/src/video/sdl2_default_v.cpp b/src/video/sdl2_default_v.cpp
-index 7dcde41..af1b09a 100644
+index 7dcde41..31e807d 100644
 --- a/src/video/sdl2_default_v.cpp
 +++ b/src/video/sdl2_default_v.cpp
-@@ -24,6 +24,10 @@
+@@ -24,6 +24,11 @@
  #include <SDL.h>
  #include <mutex>
  #include <condition_variable>
 +#ifdef __vita__
 +#	include <cstdio>
++#	include <psp2/kernel/processmgr.h>
 +#	include "../core/format.hpp"
 +#endif
  #ifdef __EMSCRIPTEN__
  #	include <emscripten.h>
  #	include <emscripten/html5.h>
-@@ -37,6 +41,14 @@ static SDL_Surface *_sdl_surface; ///< The surface to draw on/to.
+@@ -37,6 +42,14 @@ static SDL_Surface *_sdl_surface; ///< The surface to draw on/to.
  static SDL_Surface *_sdl_rgb_surface; ///< Optional surface to use for blitting all changes at once.
  static SDL_Surface *_sdl_real_surface; ///< The actual surface of the screen.
  static SDL_Palette *_sdl_palette; ///< The palette mapping.
@@ -9547,7 +9548,7 @@ index 7dcde41..af1b09a 100644
  
  /**
   * Update the dirty palette colours.
-@@ -69,7 +81,7 @@ void VideoDriver_SDL_Default::MakePalette()
+@@ -69,7 +82,7 @@ void VideoDriver_SDL_Default::MakePalette()
  	CopyPalette(this->local_palette, true);
  	this->UpdatePalette();
  
@@ -9556,7 +9557,7 @@ index 7dcde41..af1b09a 100644
  		/* When using a shadow surface, also set our palette on the real screen. This lets SDL
  		 * allocate as many colours (or approximations) as
  		 * possible, instead of using only the default SDL
-@@ -122,12 +134,54 @@ void VideoDriver_SDL_Default::Paint()
+@@ -122,12 +135,76 @@ void VideoDriver_SDL_Default::Paint()
  		this->local_palette.count_dirty = 0;
  	}
  
@@ -9575,8 +9576,12 @@ index 7dcde41..af1b09a 100644
 +	}
 +
 +	SDL_Rect r = { left, top, right - left, bottom - top };
- 
++
 +#ifdef __vita__
++	if (_vita_tex_count <= 0) {
++		this->dirty_rect = {};
++		return;
++	}
 +	if (_sdl_surface != _sdl_rgb_surface) {
 +		SDL_BlitSurface(_sdl_surface, &r, _sdl_rgb_surface, &r);
 +	}
@@ -9592,6 +9597,9 @@ index 7dcde41..af1b09a 100644
 +	Rect upload = _vita_tex_pending_dirty[idx];
 +	_vita_tex_pending_dirty[idx] = {};
 +
++	static uint32_t _vita_paint_err_logs = 0;
++	const uint64_t t0_us = sceKernelGetProcessTimeWide();
++
 +	const int u_left = Clamp(upload.left, 0, _sdl_rgb_surface->w);
 +	const int u_top = Clamp(upload.top, 0, _sdl_rgb_surface->h);
 +	const int u_right = Clamp(upload.right, u_left, _sdl_rgb_surface->w);
@@ -9599,10 +9607,25 @@ index 7dcde41..af1b09a 100644
 +	if (u_left < u_right && u_top < u_bottom) {
 +		SDL_Rect ur = { u_left, u_top, u_right - u_left, u_bottom - u_top };
 +		const uint8_t *src = static_cast<const uint8_t *>(_sdl_rgb_surface->pixels) + ur.y * _sdl_rgb_surface->pitch + ur.x * 4;
-+		SDL_UpdateTexture(_vita_textures[idx], &ur, src, _sdl_rgb_surface->pitch);
++		if (SDL_UpdateTexture(_vita_textures[idx], &ur, src, _sdl_rgb_surface->pitch) != 0 && _vita_paint_err_logs < 20) {
++			++_vita_paint_err_logs;
++			fmt::print(stderr, "[VITA] SDL_UpdateTexture failed (slot={}): {}\n", idx, SDL_GetError());
++			fflush(stderr);
++		}
 +	}
-+	SDL_RenderCopy(_vita_renderer, _vita_textures[idx], nullptr, nullptr);
++	if (SDL_RenderCopy(_vita_renderer, _vita_textures[idx], nullptr, nullptr) != 0 && _vita_paint_err_logs < 20) {
++		++_vita_paint_err_logs;
++		fmt::print(stderr, "[VITA] SDL_RenderCopy failed (slot={}): {}\n", idx, SDL_GetError());
++		fflush(stderr);
++	}
 +	SDL_RenderPresent(_vita_renderer);
+ 
++	const uint64_t paint_ms = (sceKernelGetProcessTimeWide() - t0_us) / 1000;
++	if (paint_ms >= 500 && _vita_paint_err_logs < 20) {
++		++_vita_paint_err_logs;
++		fmt::print(stderr, "[VITA] Slow Paint(): {} ms (slot={}, dirty={}x{})\n", paint_ms, idx, u_right - u_left, u_bottom - u_top);
++		fflush(stderr);
++	}
 +#else
  	if (_sdl_surface != _sdl_real_surface) {
  		SDL_BlitSurface(_sdl_surface, &r, _sdl_real_surface, &r);
@@ -9612,7 +9635,7 @@ index 7dcde41..af1b09a 100644
  
  	this->dirty_rect = {};
  }
-@@ -136,6 +190,74 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
+@@ -136,6 +213,74 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
  {
  	int bpp = BlitterFactory::GetCurrentBlitter()->GetScreenDepth();
  
@@ -9687,7 +9710,7 @@ index 7dcde41..af1b09a 100644
  	_sdl_real_surface = SDL_GetWindowSurface(this->sdl_window);
  	if (_sdl_real_surface == nullptr) UserError("SDL2: Couldn't get window surface: {}", SDL_GetError());
  
-@@ -155,6 +277,7 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
+@@ -155,6 +300,7 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
  	} else {
  		_sdl_surface = _sdl_real_surface;
  	}
@@ -9695,7 +9718,7 @@ index 7dcde41..af1b09a 100644
  
  	/* X11 doesn't appreciate it if we invalidate areas outside the window
  	 * if shared memory is enabled (read: it crashes). So, as we might have
-@@ -173,6 +296,44 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
+@@ -173,6 +319,44 @@ bool VideoDriver_SDL_Default::AllocateBackingStore(int w, int h, bool force)
  	return true;
  }
  
@@ -10114,10 +10137,10 @@ index 1ef83d7..605817c 100644
  	if (_draw_dirty_blocks) ViewportDrawDirtyBlocks();
 diff --git a/src/vita_render_pool.cpp b/src/vita_render_pool.cpp
 new file mode 100644
-index 0000000..3a6ad25
+index 0000000..629c6ea
 --- /dev/null
 +++ b/src/vita_render_pool.cpp
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,291 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -10132,6 +10155,12 @@ index 0000000..3a6ad25
 +#include "thread.h"
 +
 +#include <algorithm>
++#ifdef __vita__
++#include <cstdio>
++#include <psp2/kernel/error.h>
++#include <psp2/kernel/threadmgr/semaphore.h>
++#include "core/format.hpp"
++#endif
 +
 +#include "safeguards.h"
 +
@@ -10150,47 +10179,199 @@ index 0000000..3a6ad25
 +	this->Shutdown();
 +}
 +
-+void VitaRenderPool::EnsureStartedLocked()
++#ifdef __vita__
++
++void VitaRenderPool::EnsureStarted()
++{
++	if (this->started) return;
++	this->started = true;
++	this->stopping.store(false, std::memory_order_release);
++
++	this->workers.reserve(MAX_WORKERS);
++	for (uint32_t i = 0; i < MAX_WORKERS; ++i) {
++		SceUID s_start = sceKernelCreateSema("ottd_rstart", 0, 0, 1, nullptr);
++		SceUID s_done = sceKernelCreateSema("ottd_rdone", 0, 0, 1, nullptr);
++		if (s_start < 0 || s_done < 0) {
++			if (s_start >= 0) sceKernelDeleteSema(s_start);
++			if (s_done >= 0) sceKernelDeleteSema(s_done);
++			fmt::print(stderr, "[VITA] VitaRenderPool: failed to create semaphores for worker {} (start=0x{:08x} done=0x{:08x})\n",
++				i, static_cast<uint32_t>(s_start), static_cast<uint32_t>(s_done));
++			fflush(stderr);
++			break;
++		}
++
++		this->start_sema[i] = s_start;
++		this->done_sema[i] = s_done;
++
++		std::thread t;
++		if (StartNewThread(&t, "ottd:render", [this, i]() { this->WorkerLoop(i); })) {
++			this->workers.push_back(std::move(t));
++		} else {
++			sceKernelDeleteSema(s_start);
++			sceKernelDeleteSema(s_done);
++			this->start_sema[i] = -1;
++			this->done_sema[i] = -1;
++			break;
++		}
++	}
++
++	fmt::print(stderr, "[VITA] VitaRenderPool started ({} native-sema workers + main thread)\n", this->workers.size());
++	fflush(stderr);
++}
++
++void VitaRenderPool::WorkerLoop(uint32_t worker_index)
++{
++	const SceUID s_start = this->start_sema[worker_index];
++	const SceUID s_done = this->done_sema[worker_index];
++	const uint32_t band = worker_index + 1;
++
++	for (;;) {
++		int wait_res = sceKernelWaitSema(s_start, 1, nullptr);
++		if (wait_res < 0) {
++			fmt::print(stderr, "[VITA] VitaRenderPool worker {} wait error 0x{:08x}\n", worker_index, static_cast<uint32_t>(wait_res));
++			fflush(stderr);
++			return;
++		}
++
++		std::atomic_thread_fence(std::memory_order_acquire);
++		if (this->stopping.load(std::memory_order_relaxed)) return;
++
++		const auto *fn_ptr = this->current_task;
++		const uint32_t total = this->active_bands;
++		if (fn_ptr != nullptr && band < total) {
++			_in_render_pool_task = true;
++			(*fn_ptr)(band, total);
++			_in_render_pool_task = false;
++		}
++
++		std::atomic_thread_fence(std::memory_order_release);
++		sceKernelSignalSema(s_done, 1);
++	}
++}
++
++void VitaRenderPool::RunParallel(uint32_t band_count, const std::function<void(uint32_t, uint32_t)> &fn)
++{
++	if (_in_render_pool_task || band_count <= 1) {
++		fn(0, 1);
++		return;
++	}
++
++	this->EnsureStarted();
++	const uint32_t clamped = std::min<uint32_t>(band_count, MAX_BANDS);
++	const uint32_t use_workers = std::min<uint32_t>(clamped - 1, static_cast<uint32_t>(this->workers.size()));
++	if (use_workers == 0) {
++		for (uint32_t i = 0; i < clamped; ++i) fn(i, clamped);
++		return;
++	}
++
++	this->current_task = &fn;
++	this->active_bands = use_workers + 1;
++	std::atomic_thread_fence(std::memory_order_release);
++
++	for (uint32_t i = 0; i < use_workers; ++i) {
++		int sig_res = sceKernelSignalSema(this->start_sema[i], 1);
++		if (sig_res < 0) {
++			fmt::print(stderr, "[VITA] VitaRenderPool signal worker {} failed: 0x{:08x}\n", i, static_cast<uint32_t>(sig_res));
++			fflush(stderr);
++		}
++	}
++
++	_in_render_pool_task = true;
++	fn(0, use_workers + 1);
++	_in_render_pool_task = false;
++
++	for (uint32_t i = 0; i < use_workers; ++i) {
++		bool logged_stall = false;
++		for (;;) {
++			SceUInt timeout_us = 2000000; // 2 second watchdog
++			int res = sceKernelWaitSema(this->done_sema[i], 1, &timeout_us);
++			if (res >= 0) break;
++			if (!logged_stall) {
++				logged_stall = true;
++				fmt::print(stderr, "[VITA] WATCHDOG: VitaRenderPool waiting >2s on worker {} (res=0x{:08x}, bands={})\n",
++					i, static_cast<uint32_t>(res), use_workers + 1);
++				fflush(stderr);
++			}
++			/* Stop retrying on non-timeout fatal semaphore errors so we do not spin forever. */
++			if (static_cast<uint32_t>(res) != static_cast<uint32_t>(SCE_KERNEL_ERROR_WAIT_TIMEOUT)) break;
++		}
++	}
++
++	std::atomic_thread_fence(std::memory_order_acquire);
++	this->current_task = nullptr;
++}
++
++void VitaRenderPool::Shutdown()
++{
++	if (!this->started) return;
++
++	this->stopping.store(true, std::memory_order_release);
++	const size_t count = this->workers.size();
++	for (size_t i = 0; i < count; ++i) {
++		if (this->start_sema[i] >= 0) {
++			sceKernelSignalSema(this->start_sema[i], 1);
++		}
++	}
++	for (auto &t : this->workers) {
++		if (t.joinable()) t.join();
++	}
++	this->workers.clear();
++
++	for (uint32_t i = 0; i < MAX_WORKERS; ++i) {
++		if (this->start_sema[i] >= 0) {
++			sceKernelDeleteSema(this->start_sema[i]);
++			this->start_sema[i] = -1;
++		}
++		if (this->done_sema[i] >= 0) {
++			sceKernelDeleteSema(this->done_sema[i]);
++			this->done_sema[i] = -1;
++		}
++	}
++	this->started = false;
++}
++
++#else
++
++void VitaRenderPool::EnsureStarted()
 +{
 +	if (this->started) return;
 +	this->started = true;
 +	this->stopping = false;
++	this->worker_go.fill(false);
 +
-+	const uint32_t num_workers = MAX_BANDS - 1;
-+	this->workers.reserve(num_workers);
-+	for (uint32_t i = 0; i < num_workers; ++i) {
-+		uint32_t band = i + 1;
++	this->workers.reserve(MAX_WORKERS);
++	for (uint32_t i = 0; i < MAX_WORKERS; ++i) {
 +		std::thread t;
-+		if (StartNewThread(&t, "ottd:render", [this, band]() { this->WorkerLoop(band); })) {
++		if (StartNewThread(&t, "ottd:render", [this, i]() { this->WorkerLoop(i); })) {
 +			this->workers.push_back(std::move(t));
 +		}
 +	}
 +}
 +
-+void VitaRenderPool::WorkerLoop(uint32_t band_index)
++void VitaRenderPool::WorkerLoop(uint32_t worker_index)
 +{
-+	uint64_t my_gen = 0;
++	const uint32_t band = worker_index + 1;
 +	for (;;) {
 +		uint32_t total = 1;
 +		const std::function<void(uint32_t, uint32_t)> *fn_ptr = nullptr;
 +		{
 +			std::unique_lock<std::mutex> lock(this->mutex);
-+			this->cv_work.wait(lock, [&]() { return this->stopping || this->generation != my_gen; });
++			this->cv_work.wait(lock, [&]() { return this->stopping || this->worker_go[worker_index]; });
 +			if (this->stopping) return;
-+			my_gen = this->generation;
++			this->worker_go[worker_index] = false;
 +			total = this->active_bands;
 +			fn_ptr = this->current_task;
 +		}
 +
-+		if (band_index < total && fn_ptr != nullptr) {
++		if (band < total && fn_ptr != nullptr) {
 +			_in_render_pool_task = true;
-+			(*fn_ptr)(band_index, total);
++			(*fn_ptr)(band, total);
 +			_in_render_pool_task = false;
++		}
 +
-+			std::lock_guard<std::mutex> lock(this->mutex);
-+			if (--this->remaining == 0) {
-+				this->cv_done.notify_one();
-+			}
++		std::lock_guard<std::mutex> lock(this->mutex);
++		if (--this->remaining == 0) {
++			this->cv_done.notify_one();
 +		}
 +	}
 +}
@@ -10202,31 +10383,30 @@ index 0000000..3a6ad25
 +		return;
 +	}
 +
-+	uint32_t clamped = std::min<uint32_t>(band_count, MAX_BANDS);
-+	uint32_t worker_bands = 0;
++	const uint32_t clamped = std::min<uint32_t>(band_count, MAX_BANDS);
++	uint32_t use_workers = 0;
 +	{
 +		std::lock_guard<std::mutex> lock(this->mutex);
-+		this->EnsureStartedLocked();
-+		if (this->workers.empty()) {
-+			worker_bands = 0;
-+		} else {
-+			worker_bands = std::min<uint32_t>(clamped - 1, static_cast<uint32_t>(this->workers.size()));
++		this->EnsureStarted();
++		use_workers = std::min<uint32_t>(clamped - 1, static_cast<uint32_t>(this->workers.size()));
++		if (use_workers > 0) {
 +			this->current_task = &fn;
-+			this->active_bands = worker_bands + 1;
-+			this->remaining = worker_bands;
-+			this->generation++;
++			this->active_bands = use_workers + 1;
++			this->remaining = use_workers;
++			for (uint32_t i = 0; i < use_workers; ++i) {
++				this->worker_go[i] = true;
++			}
++			this->cv_work.notify_all();
 +		}
 +	}
 +
-+	if (worker_bands == 0) {
++	if (use_workers == 0) {
 +		for (uint32_t i = 0; i < clamped; ++i) fn(i, clamped);
 +		return;
 +	}
 +
-+	this->cv_work.notify_all();
-+
 +	_in_render_pool_task = true;
-+	fn(0, worker_bands + 1);
++	fn(0, use_workers + 1);
 +	_in_render_pool_task = false;
 +
 +	std::unique_lock<std::mutex> lock(this->mutex);
@@ -10244,18 +10424,20 @@ index 0000000..3a6ad25
 +		to_join = std::move(this->workers);
 +		this->workers.clear();
 +		this->started = false;
++		this->cv_work.notify_all();
 +	}
-+	this->cv_work.notify_all();
 +	for (auto &t : to_join) {
 +		if (t.joinable()) t.join();
 +	}
 +}
++
++#endif
 diff --git a/src/vita_render_pool.h b/src/vita_render_pool.h
 new file mode 100644
-index 0000000..b6b00e0
+index 0000000..8f3704c
 --- /dev/null
 +++ b/src/vita_render_pool.h
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,71 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -10268,21 +10450,27 @@ index 0000000..b6b00e0
 +#ifndef VITA_RENDER_POOL_H
 +#define VITA_RENDER_POOL_H
 +
++#include <array>
++#include <atomic>
 +#include <condition_variable>
 +#include <cstdint>
 +#include <functional>
 +#include <mutex>
 +#include <thread>
 +#include <vector>
++#ifdef __vita__
++#include <psp2/types.h>
++#endif
 +
 +/**
 + * Lightweight 3-core barrier worker pool (caller + 2 persistent worker threads).
-+ * Used to parallelize read-only viewport rasterization and PaletteAnimate across all 3 PS Vita user cores
-+ * without per-frame thread creation overhead or spinlock battery drain.
++ * Uses native PS Vita kernel semaphores on __vita__ to completely avoid VitaSDK's
++ * pthread-embedded condition_variable broadcast race under rapid 60-120 Hz frame barriers.
 + */
 +class VitaRenderPool {
 +public:
 +	static constexpr uint32_t MAX_BANDS = 3;
++	static constexpr uint32_t MAX_WORKERS = MAX_BANDS - 1;
 +
 +	static VitaRenderPool &Get();
 +
@@ -10298,19 +10486,26 @@ index 0000000..b6b00e0
 +	VitaRenderPool(const VitaRenderPool &) = delete;
 +	VitaRenderPool &operator=(const VitaRenderPool &) = delete;
 +
-+	void EnsureStartedLocked();
-+	void WorkerLoop(uint32_t band_index);
++	void EnsureStarted();
++	void WorkerLoop(uint32_t worker_index);
 +
++	std::vector<std::thread> workers;
++	const std::function<void(uint32_t, uint32_t)> *current_task = nullptr;
++	uint32_t active_bands = 1;
++	bool started = false;
++
++#ifdef __vita__
++	std::array<SceUID, MAX_WORKERS> start_sema{ -1, -1 };
++	std::array<SceUID, MAX_WORKERS> done_sema{ -1, -1 };
++	std::atomic<bool> stopping{false};
++#else
 +	std::mutex mutex;
 +	std::condition_variable cv_work;
 +	std::condition_variable cv_done;
-+	std::vector<std::thread> workers;
-+	const std::function<void(uint32_t, uint32_t)> *current_task = nullptr;
-+	uint64_t generation = 0;
-+	uint32_t active_bands = 1;
++	std::array<bool, MAX_WORKERS> worker_go{ false, false };
 +	uint32_t remaining = 0;
-+	bool started = false;
 +	bool stopping = false;
++#endif
 +};
 +
 +#endif /* VITA_RENDER_POOL_H */
