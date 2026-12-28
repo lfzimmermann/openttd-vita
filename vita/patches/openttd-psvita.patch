@@ -841,10 +841,10 @@ index 0589605..432a9b6 100644
  	/* First tell the game we're bootstrapping. */
 diff --git a/src/controller.cpp b/src/controller.cpp
 new file mode 100644
-index 0000000..b980212
+index 0000000..cdb7011
 --- /dev/null
 +++ b/src/controller.cpp
-@@ -0,0 +1,1731 @@
+@@ -0,0 +1,1755 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -1509,6 +1509,7 @@ index 0000000..b980212
 +void ControllerManager::ReleaseAllHeldStates()
 +{
 +	this->button_held.fill(false);
++	this->button_suppressed_until_release.fill(false);
 +	this->left_stick_x = 0.0f;
 +	this->left_stick_y = 0.0f;
 +	this->right_stick_x = 0.0f;
@@ -1542,11 +1543,27 @@ index 0000000..b980212
 +	this->capture_callback = nullptr;
 +}
 +
++void ControllerManager::SuppressMouseClicksUntilRelease()
++{
++	for (size_t i = 0; i < ControllerConfig::NUM_BUTTONS; ++i) {
++		if (!this->button_held[i]) continue;
++		ControllerAction act = this->config.bindings[i];
++		if (act == ControllerAction::LeftClick || act == ControllerAction::RightClick || act == ControllerAction::MiddleClick) {
++			this->button_suppressed_until_release[i] = true;
++		}
++	}
++	this->touch_left_held = false;
++	this->touch_right_held = false;
++	this->tap_left_ticks = 0;
++	this->tap_right_ticks = 0;
++	this->RefreshMouseButtonStates();
++}
++
 +bool ControllerManager::IsActionHeld(ControllerAction action) const
 +{
 +	if (action == ControllerAction::None) return false;
 +	for (size_t i = 0; i < ControllerConfig::NUM_BUTTONS; ++i) {
-+		if (this->button_held[i] && this->config.bindings[i] == action) return true;
++		if (this->button_held[i] && !this->button_suppressed_until_release[i] && this->config.bindings[i] == action) return true;
 +	}
 +	return false;
 +}
@@ -1783,6 +1800,9 @@ index 0000000..b980212
 +	}
 +
 +	this->button_held[idx] = pressed;
++	if (!pressed) {
++		this->button_suppressed_until_release[idx] = false;
++	}
 +
 +	ControllerAction action = this->config.GetBinding(button);
 +
@@ -1796,13 +1816,17 @@ index 0000000..b980212
 +		} else if (!want_radial && this->radial_menu_held) {
 +			this->radial_menu_held = false;
 +			CloseRadialMenu();
-+			this->RefreshMouseButtonStates();
++			this->SuppressMouseClicksUntilRelease();
 +		}
 +		return;
 +	}
 +
-+	/* While the toolbar radial menu is open, Cross confirms/drills down, Circle goes back, and D-Pad steps. */
++	/* While the toolbar radial menu is open, Cross confirms/drills down, Circle goes back, and D-Pad steps.
++	 * Consume the button until physical release so confirming a tool with Cross never leaks into LeftClick. */
 +	if (IsRadialMenuOpen()) {
++		if (pressed) {
++			this->button_suppressed_until_release[idx] = true;
++		}
 +		if (pressed && !was_pressed) {
 +			if (button == ControllerButton::Cross || action == ControllerAction::LeftClick || action == ControllerAction::ConfirmEnter) {
 +				RadialMenuConfirm();
@@ -2578,10 +2602,10 @@ index 0000000..b980212
 +}
 diff --git a/src/controller.h b/src/controller.h
 new file mode 100644
-index 0000000..97724f8
+index 0000000..70a13c7
 --- /dev/null
 +++ b/src/controller.h
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,343 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -2816,6 +2840,9 @@ index 0000000..97724f8
 +	/** Reset all held virtual states (e.g., when changing modes or resetting defaults). */
 +	void ReleaseAllHeldStates();
 +
++	/** Suppress currently-held mouse-click buttons/taps until physically released (e.g., after radial menu confirm). */
++	void SuppressMouseClicksUntilRelease();
++
 +	/** Public helpers used by both SDL3 events and unit tests. */
 +	void OnButtonStateChanged(ControllerButton button, bool pressed);
 +	void OnFrontFingerDown(uint64_t finger_id, float nx, float ny, uint64_t now_ms);
@@ -2855,6 +2882,7 @@ index 0000000..97724f8
 +	ControllerConfig config{};
 +
 +	std::array<bool, ControllerConfig::NUM_BUTTONS> button_held{};
++	std::array<bool, ControllerConfig::NUM_BUTTONS> button_suppressed_until_release{};
 +	std::optional<ControllerButton> last_pressed_button{};
 +	std::function<void(ControllerButton)> capture_callback{};
 +
@@ -6907,10 +6935,10 @@ index 0000000..5be9270
 +#endif /* RADIAL_MENU_H */
 diff --git a/src/radial_menu_gui.cpp b/src/radial_menu_gui.cpp
 new file mode 100644
-index 0000000..1afa951
+index 0000000..42ce548
 --- /dev/null
 +++ b/src/radial_menu_gui.cpp
-@@ -0,0 +1,1588 @@
+@@ -0,0 +1,1589 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -8210,6 +8238,7 @@ index 0000000..1afa951
 +		}
 +
 +		this->Close();
++		ControllerManager::Get().SuppressMouseClicksUntilRelease();
 +		if (action) action();
 +	}
 +
@@ -8977,10 +9006,10 @@ index 32715c4..eb5c559 100644
  )
 diff --git a/src/tests/controller.cpp b/src/tests/controller.cpp
 new file mode 100644
-index 0000000..445ff69
+index 0000000..927cf1c
 --- /dev/null
 +++ b/src/tests/controller.cpp
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,171 @@
 +/*
 + * This file is part of OpenTTD.
 + * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
@@ -9127,6 +9156,30 @@ index 0000000..445ff69
 +
 +	/* Single-item ring always selects 0 when outside deadzone */
 +	CHECK(RadialSectorFromStick(-1.0f, 0.5f, 1, 18, false) == 0u);
++}
++
++TEST_CASE("ControllerManager suppresses LeftClick until physical button release")
++{
++	ControllerManager &mgr = ControllerManager::Get();
++	mgr.GetConfig() = ControllerConfig{};
++	mgr.ReleaseAllHeldStates();
++
++	/* Hold Cross (default LeftClick) -> active. */
++	mgr.OnButtonStateChanged(ControllerButton::Cross, true);
++	CHECK(mgr.IsActionHeld(ControllerAction::LeftClick));
++
++	/* Suppressing mouse clicks (as radial confirm does) immediately clears LeftClick even while Cross stays held. */
++	mgr.SuppressMouseClicksUntilRelease();
++	CHECK_FALSE(mgr.IsActionHeld(ControllerAction::LeftClick));
++
++	/* Releasing Cross clears suppression; pressing Cross fresh activates LeftClick again. */
++	mgr.OnButtonStateChanged(ControllerButton::Cross, false);
++	CHECK_FALSE(mgr.IsActionHeld(ControllerAction::LeftClick));
++
++	mgr.OnButtonStateChanged(ControllerButton::Cross, true);
++	CHECK(mgr.IsActionHeld(ControllerAction::LeftClick));
++
++	mgr.ReleaseAllHeldStates();
 +}
 diff --git a/src/tests/random_access_file.cpp b/src/tests/random_access_file.cpp
 new file mode 100644
