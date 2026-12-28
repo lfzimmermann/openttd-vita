@@ -9778,7 +9778,7 @@ index 8576bc7..885b9b6 100644
  protected:
  	bool AllocateBackingStore(int w, int h, bool force = false) override;
 diff --git a/src/video/sdl2_v.cpp b/src/video/sdl2_v.cpp
-index 46253bf..b0be788 100644
+index 46253bf..14e46e0 100644
 --- a/src/video/sdl2_v.cpp
 +++ b/src/video/sdl2_v.cpp
 @@ -19,6 +19,7 @@
@@ -9789,18 +9789,23 @@ index 46253bf..b0be788 100644
  #include "sdl2_v.h"
  #include <SDL.h>
  #ifdef __EMSCRIPTEN__
-@@ -59,6 +60,10 @@ static const Dimension _default_resolutions[] = {
+@@ -59,6 +60,15 @@ static const Dimension _default_resolutions[] = {
  static void FindResolutions()
  {
  	_resolutions.clear();
 +#ifdef __vita__
++	/* Strictly integer-scaled, full-screen resolutions for the 960x544 PS Vita OLED panel:
++	 *   480x272 -> exact 2x2 physical pixels per logical pixel (4x fewer pixels rendered)
++	 *   960x544 -> native 1x1 physical pixels
++	 * (Next common divisor of 960 and 544 is 4 -> 240x136, which is too small for OpenTTD's UI.) */
++	_resolutions.emplace_back(480, 272);
 +	_resolutions.emplace_back(960, 544);
 +	return;
 +#endif
  
  	for (int display = 0; display < SDL_GetNumVideoDisplays(); display++) {
  		for (int i = 0; i < SDL_GetNumDisplayModes(display); i++) {
-@@ -113,6 +118,10 @@ static void GetAvailableVideoMode(uint *w, uint *h)
+@@ -113,6 +123,10 @@ static void GetAvailableVideoMode(uint *w, uint *h)
   */
  static uint FindStartupDisplay(uint startup_display)
  {
@@ -9811,7 +9816,7 @@ index 46253bf..b0be788 100644
  	int num_displays = SDL_GetNumVideoDisplays();
  
  	/* If the user indicated a valid monitor, use that. */
-@@ -154,6 +163,13 @@ bool VideoDriver_SDL_Base::CreateMainWindow(uint w, uint h, uint flags)
+@@ -154,6 +168,13 @@ bool VideoDriver_SDL_Base::CreateMainWindow(uint w, uint h, uint flags)
  {
  	if (this->sdl_window != nullptr) return true;
  
@@ -9825,7 +9830,7 @@ index 46253bf..b0be788 100644
  	flags |= SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
  
  	if (_fullscreen) {
-@@ -166,6 +182,7 @@ bool VideoDriver_SDL_Base::CreateMainWindow(uint w, uint h, uint flags)
+@@ -166,6 +187,7 @@ bool VideoDriver_SDL_Base::CreateMainWindow(uint w, uint h, uint flags)
  		x = r.x + std::max(0, r.w - static_cast<int>(w)) / 2;
  		y = r.y + std::max(0, r.h - static_cast<int>(h)) / 4; // decent desktops have taskbars at the bottom
  	}
@@ -9833,7 +9838,7 @@ index 46253bf..b0be788 100644
  
  	std::string caption = VideoDriver::GetCaption();
  	this->sdl_window = SDL_CreateWindow(
-@@ -179,6 +196,7 @@ bool VideoDriver_SDL_Base::CreateMainWindow(uint w, uint h, uint flags)
+@@ -179,6 +201,7 @@ bool VideoDriver_SDL_Base::CreateMainWindow(uint w, uint h, uint flags)
  		return false;
  	}
  
@@ -9841,7 +9846,7 @@ index 46253bf..b0be788 100644
  	std::string icon_path = FioFindFullPath(Subdirectory::Baseset, "openttd.32.bmp");
  	if (!icon_path.empty()) {
  		/* Give the application an icon */
-@@ -192,6 +210,7 @@ bool VideoDriver_SDL_Base::CreateMainWindow(uint w, uint h, uint flags)
+@@ -192,6 +215,7 @@ bool VideoDriver_SDL_Base::CreateMainWindow(uint w, uint h, uint flags)
  			SDL_FreeSurface(icon);
  		}
  	}
@@ -9849,7 +9854,26 @@ index 46253bf..b0be788 100644
  
  	return true;
  }
-@@ -420,6 +439,8 @@ bool VideoDriver_SDL_Base::PollEvent()
+@@ -209,8 +233,18 @@ bool VideoDriver_SDL_Base::CreateMainSurface(uint w, uint h, bool resize)
+ 	Debug(Facility::Driver, Severity::Error, "SDL2: using mode {}x{}", w, h);
+ 
+ 	if (!this->CreateMainWindow(w, h)) return false;
++#ifndef __vita__
+ 	if (resize) SDL_SetWindowSize(this->sdl_window, w, h);
++#else
++	(void)resize;
++#endif
+ 	this->ClientSizeChanged(w, h, true);
++#ifdef __vita__
++	/* Keep cursor inside the new logical framebuffer bounds when switching resolutions. */
++	_cursor.pos.x = Clamp(_cursor.pos.x, 0, std::max(0, _screen.width - 1));
++	_cursor.pos.y = Clamp(_cursor.pos.y, 0, std::max(0, _screen.height - 1));
++	_cursor.dirty = true;
++#endif
+ 
+ 	/* When in full screen, we will always have the mouse cursor
+ 	 * within the window, even though SDL does not give us the
+@@ -420,6 +454,8 @@ bool VideoDriver_SDL_Base::PollEvent()
  
  	if (!SDL_PollEvent(&ev)) return false;
  
@@ -9858,7 +9882,7 @@ index 46253bf..b0be788 100644
  	switch (ev.type) {
  		case SDL_MOUSEMOTION: {
  			int32_t x = ev.motion.x;
-@@ -578,6 +599,12 @@ static std::optional<std::string_view> InitializeSDL()
+@@ -578,6 +614,12 @@ static std::optional<std::string_view> InitializeSDL()
  #ifdef SDL_HINT_APP_NAME
  	SDL_SetHint(SDL_HINT_APP_NAME, "OpenTTD");
  #endif
@@ -9871,20 +9895,22 @@ index 46253bf..b0be788 100644
  
  	if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) return SDL_GetError();
  	return std::nullopt;
-@@ -589,7 +616,12 @@ static std::optional<std::string_view> InitializeSDL()
+@@ -589,7 +631,14 @@ static std::optional<std::string_view> InitializeSDL()
   */
  std::optional<std::string_view> VideoDriver_SDL_Base::Initialize()
  {
 +#ifdef __vita__
-+	_cur_resolution = { 960, 544 };
 +	_fullscreen = true;
++	if (_cur_resolution.width == 0 || _cur_resolution.height == 0) {
++		_cur_resolution = { 960, 544 };
++	}
 +#else
  	this->UpdateAutoResolution();
 +#endif
  
  	auto error = InitializeSDL();
  	if (error) return error;
-@@ -635,6 +667,15 @@ std::optional<std::string_view> VideoDriver_SDL_Base::Start(const StringList &pa
+@@ -635,6 +684,15 @@ std::optional<std::string_view> VideoDriver_SDL_Base::Start(const StringList &pa
  	SDL_StopTextInput();
  	this->edit_box_focused = false;
  
@@ -9900,7 +9926,7 @@ index 46253bf..b0be788 100644
  #ifdef __EMSCRIPTEN__
  	this->is_game_threaded = false;
  #else
-@@ -646,6 +687,7 @@ std::optional<std::string_view> VideoDriver_SDL_Base::Start(const StringList &pa
+@@ -646,6 +704,7 @@ std::optional<std::string_view> VideoDriver_SDL_Base::Start(const StringList &pa
  
  void VideoDriver_SDL_Base::Stop()
  {
@@ -9908,7 +9934,7 @@ index 46253bf..b0be788 100644
  	SDL_QuitSubSystem(SDL_INIT_VIDEO);
  	if (SDL_WasInit(SDL_INIT_EVERYTHING) == 0) {
  		SDL_Quit(); // If there's nothing left, quit SDL
-@@ -654,23 +696,29 @@ void VideoDriver_SDL_Base::Stop()
+@@ -654,23 +713,29 @@ void VideoDriver_SDL_Base::Stop()
  
  void VideoDriver_SDL_Base::InputLoop()
  {
@@ -9948,7 +9974,7 @@ index 46253bf..b0be788 100644
  
  	if (old_ctrl_pressed != _ctrl_pressed) HandleCtrlChanged();
  }
-@@ -735,6 +783,11 @@ bool VideoDriver_SDL_Base::ChangeResolution(int w, int h)
+@@ -735,6 +800,11 @@ bool VideoDriver_SDL_Base::ChangeResolution(int w, int h)
  
  bool VideoDriver_SDL_Base::ToggleFullscreen(bool fullscreen)
  {
@@ -9960,7 +9986,18 @@ index 46253bf..b0be788 100644
  	/* Remember current window size */
  	int w, h;
  	SDL_GetWindowSize(this->sdl_window, &w, &h);
-@@ -773,6 +826,9 @@ bool VideoDriver_SDL_Base::AfterBlitterChange()
+@@ -766,13 +836,20 @@ bool VideoDriver_SDL_Base::ToggleFullscreen(bool fullscreen)
+ bool VideoDriver_SDL_Base::AfterBlitterChange()
+ {
+ 	assert(BlitterFactory::GetCurrentBlitter()->GetScreenDepth() != 0);
++#ifdef __vita__
++	return CreateMainSurface(_cur_resolution.width, _cur_resolution.height, false);
++#else
+ 	int w, h;
+ 	SDL_GetWindowSize(this->sdl_window, &w, &h);
+ 	return CreateMainSurface(w, h, false);
++#endif
+ }
  
  Dimension VideoDriver_SDL_Base::GetScreenSize() const
  {
