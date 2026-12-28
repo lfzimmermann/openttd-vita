@@ -3405,7 +3405,7 @@ index 89a5193..24ffce1 100644
  }
  #endif
 diff --git a/src/fileio.cpp b/src/fileio.cpp
-index 5a0ce47..934dbdf 100644
+index 5a0ce47..d871a33 100644
 --- a/src/fileio.cpp
 +++ b/src/fileio.cpp
 @@ -19,6 +19,11 @@
@@ -3420,7 +3420,19 @@ index 5a0ce47..934dbdf 100644
  #else
  #include <unistd.h>
  #include <pwd.h>
-@@ -132,6 +137,14 @@ bool FioCheckFileExists(std::string_view filename, Subdirectory subdir)
+@@ -30,6 +35,11 @@
+ 
+ /** Whether the working directory should be scanned. */
+ static bool _do_scan_working_directory = true;
++#ifdef __vita__
++/** Cached presence of optional legacy TTD directories (gm/ and data/) to avoid hundreds of failed sceIoOpen probes. */
++static bool _vita_has_old_gm = false;
++static bool _vita_has_old_data = false;
++#endif
+ 
+ extern std::string _config_file;
+ extern std::string _highscore_file;
+@@ -132,6 +142,14 @@ bool FioCheckFileExists(std::string_view filename, Subdirectory subdir)
   */
  bool FileExists(std::string_view filename)
  {
@@ -3435,7 +3447,133 @@ index 5a0ce47..934dbdf 100644
  	std::error_code ec;
  	return std::filesystem::exists(OTTD2FS(filename), ec);
  }
-@@ -320,6 +333,24 @@ std::optional<FileHandle> FioFOpenFile(std::string_view filename, std::string_vi
+@@ -297,12 +315,25 @@ std::optional<FileHandle> FioFOpenFile(std::string_view filename, std::string_vi
+ 	if (!f.has_value() && subdir != Subdirectory::None) {
+ 		switch (subdir) {
+ 			case Subdirectory::Baseset:
++#ifdef __vita__
++				if (_vita_has_old_gm || !_tar_filelist[Subdirectory::OldGm].empty()) {
++					f = FioFOpenFile(filename, mode, Subdirectory::OldGm, filesize);
++					if (f.has_value()) break;
++				}
++				[[fallthrough]];
++			case Subdirectory::NewGrf:
++				if (_vita_has_old_data || !_tar_filelist[Subdirectory::OldData].empty()) {
++					f = FioFOpenFile(filename, mode, Subdirectory::OldData, filesize);
++				}
++				break;
++#else
+ 				f = FioFOpenFile(filename, mode, Subdirectory::OldGm, filesize);
+ 				if (f.has_value()) break;
+ 				[[fallthrough]];
+ 			case Subdirectory::NewGrf:
+ 				f = FioFOpenFile(filename, mode, Subdirectory::OldData, filesize);
+ 				break;
++#endif
+ 
+ 			default:
+ 				f = FioFOpenFile(filename, mode, Subdirectory::None, filesize);
+@@ -313,6 +344,99 @@ std::optional<FileHandle> FioFOpenFile(std::string_view filename, std::string_vi
+ 	return f;
+ }
+ 
++#ifdef __vita__
++/**
++ * Resolve a readable file in OpenTTD's search paths or tar archives without opening it.
++ * @param filename Logical filename to resolve.
++ * @param subdir Subdirectory to search in.
++ * @param[out] disk_path Actual path on disk (regular file or containing .tar archive).
++ * @param[out] offset Byte offset inside \a disk_path (0 for loose files, tar entry offset inside .tar).
++ * @param[out] size Size of the logical file in bytes.
++ * @return \c true if the file exists and was resolved.
++ */
++bool FioResolveReadLocation(std::string_view filename, Subdirectory subdir, std::string &disk_path, size_t &offset, size_t &size)
++{
++	assert(subdir < Subdirectory::End || subdir == Subdirectory::None);
++
++	auto TryStatRegular = [&](const std::string &candidate, size_t &out_size) -> bool {
++		SceIoStat st{};
++		if (sceIoGetstat(candidate.c_str(), &st) >= 0 && SCE_S_ISREG(st.st_mode)) {
++			out_size = static_cast<size_t>(st.st_size);
++			return true;
++		}
++		return false;
++	};
++
++	for (Searchpath sp : _valid_searchpaths) {
++		std::string buf = (subdir == Subdirectory::None) ? std::string{filename} : fmt::format("{}{}", FioGetDirectory(sp, subdir), filename);
++		size_t found_size = 0;
++		if (TryStatRegular(buf, found_size)) {
++			disk_path = std::move(buf);
++			offset = 0;
++			size = found_size;
++			return true;
++		}
++		if (strtolower(buf, subdir == Subdirectory::None ? 0 : _searchpaths[sp].size() - 1) && TryStatRegular(buf, found_size)) {
++			disk_path = std::move(buf);
++			offset = 0;
++			size = found_size;
++			return true;
++		}
++		if (subdir == Subdirectory::None) break;
++	}
++
++	if (subdir != Subdirectory::None) {
++		std::string resolved_name{filename};
++		strtolower(resolved_name);
++
++		std::istringstream ss(resolved_name);
++		std::vector<std::string> tokens;
++		for (std::string token; std::getline(ss, token, PATHSEPCHAR); /* nothing */) {
++			if (token == "..") {
++				if (tokens.size() < 2) return false;
++				tokens.pop_back();
++			} else if (token != ".") {
++				tokens.push_back(token);
++			}
++		}
++
++		resolved_name.clear();
++		bool first = true;
++		for (const std::string &token : tokens) {
++			if (!first) resolved_name += PATHSEP;
++			resolved_name += token;
++			first = false;
++		}
++
++		TarFileList::iterator it = _tar_filelist[subdir].find(resolved_name);
++		if (it != _tar_filelist[subdir].end()) {
++			disk_path = it->second.tar_filename;
++			offset = it->second.position;
++			size = it->second.size;
++			return true;
++		}
++
++		switch (subdir) {
++			case Subdirectory::Baseset:
++				if (_vita_has_old_gm || !_tar_filelist[Subdirectory::OldGm].empty()) {
++					if (FioResolveReadLocation(filename, Subdirectory::OldGm, disk_path, offset, size)) return true;
++				}
++				[[fallthrough]];
++			case Subdirectory::NewGrf:
++				if (_vita_has_old_data || !_tar_filelist[Subdirectory::OldData].empty()) {
++					if (FioResolveReadLocation(filename, Subdirectory::OldData, disk_path, offset, size)) return true;
++				}
++				break;
++
++			default:
++				return FioResolveReadLocation(filename, Subdirectory::None, disk_path, offset, size);
++		}
++	}
++
++	return false;
++}
++#endif
++
+ /**
+  * Create a directory with the given name
+  * If the parent directory does not exist, it will try to create that as well.
+@@ -320,6 +444,24 @@ std::optional<FileHandle> FioFOpenFile(std::string_view filename, std::string_vi
   */
  void FioCreateDirectory(const std::string &name)
  {
@@ -3460,7 +3598,7 @@ index 5a0ce47..934dbdf 100644
  	/* Ignore directory creation errors; they'll surface later on. */
  	std::error_code error_code;
  	std::filesystem::create_directories(OTTD2FS(name), error_code);
-@@ -332,6 +363,14 @@ void FioCreateDirectory(const std::string &name)
+@@ -332,6 +474,14 @@ void FioCreateDirectory(const std::string &name)
   */
  bool FioRemove(const std::string &filename)
  {
@@ -3475,7 +3613,7 @@ index 5a0ce47..934dbdf 100644
  	std::filesystem::path path = OTTD2FS(filename);
  	std::error_code error_code;
  	if (!std::filesystem::remove(path, error_code)) {
-@@ -744,6 +783,8 @@ static std::string GetHomeDir()
+@@ -744,6 +894,8 @@ static std::string GetHomeDir()
  	BPath path;
  	find_directory(B_USER_SETTINGS_DIRECTORY, &path);
  	return std::string(path.Path());
@@ -3484,7 +3622,7 @@ index 5a0ce47..934dbdf 100644
  #else
  	auto home_env = GetEnv("HOME"); // Stack var, shouldn't be freed
  	if (home_env.has_value()) return std::string(*home_env);
-@@ -816,6 +857,20 @@ void DetermineBasePaths(std::string_view exe)
+@@ -816,6 +968,20 @@ void DetermineBasePaths(std::string_view exe)
  	_searchpaths[Searchpath::SharedDir].clear();
  #endif
  
@@ -3505,7 +3643,7 @@ index 5a0ce47..934dbdf 100644
  	char cwd[MAX_PATH];
  	if (getcwd(cwd, MAX_PATH) == nullptr) *cwd = '\0';
  
-@@ -998,6 +1053,8 @@ void DeterminePaths(std::string_view exe, bool only_local_path)
+@@ -998,6 +1164,8 @@ void DeterminePaths(std::string_view exe, bool only_local_path)
  	_secrets_file = config_dir + "secrets.cfg";
  	extern std::string _favs_file;
  	_favs_file = config_dir + "favs.cfg";
@@ -3514,7 +3652,34 @@ index 5a0ce47..934dbdf 100644
  
  #ifdef USE_XDG
  	if (config_dir == config_home) {
-@@ -1123,6 +1180,35 @@ static uint ScanPath(FileScanner *fs, std::string_view extension, const std::fil
+@@ -1045,6 +1213,16 @@ void DeterminePaths(std::string_view exe, bool only_local_path)
+ 		FioCreateDirectory(FioGetDirectory(Searchpath::AutodownloadDir, subdir));
+ 	}
+ 
++#ifdef __vita__
++	_vita_has_old_gm = false;
++	_vita_has_old_data = false;
++	for (Searchpath sp : _valid_searchpaths) {
++		if (sp == Searchpath::WorkingDir && !_do_scan_working_directory) continue;
++		if (FileExists(FioGetDirectory(sp, Subdirectory::OldGm))) _vita_has_old_gm = true;
++		if (FileExists(FioGetDirectory(sp, Subdirectory::OldData))) _vita_has_old_data = true;
++	}
++#endif
++
+ 	extern std::string _log_file;
+ 	_log_file = _personal_dir + "openttd.log";
+ }
+@@ -1080,6 +1258,9 @@ std::unique_ptr<char[]> ReadFileToMem(const std::string &filename, size_t &lenp,
+ 	auto in = FileHandle::Open(filename, "rb");
+ 	if (!in.has_value()) return nullptr;
+ 
++#ifdef __vita__
++	setvbuf(*in, nullptr, _IONBF, 0);
++#endif
+ 	fseek(*in, 0, SEEK_END);
+ 	size_t len = ftell(*in);
+ 	fseek(*in, 0, SEEK_SET);
+@@ -1123,6 +1304,35 @@ static uint ScanPath(FileScanner *fs, std::string_view extension, const std::fil
  {
  	uint num = 0;
  
@@ -3550,8 +3715,57 @@ index 5a0ce47..934dbdf 100644
  	std::error_code error_code;
  	for (const auto &dir_entry : std::filesystem::directory_iterator(path, error_code)) {
  		if (dir_entry.is_directory()) {
+@@ -1175,6 +1385,10 @@ uint FileScanner::Scan(std::string_view extension, Subdirectory sd, bool tars, b
+ 	for (Searchpath sp : _valid_searchpaths) {
+ 		/* Don't search in the working directory */
+ 		if (sp == Searchpath::WorkingDir && !_do_scan_working_directory) continue;
++#ifdef __vita__
++		if (sd == Subdirectory::OldGm && !_vita_has_old_gm) continue;
++		if (sd == Subdirectory::OldData && !_vita_has_old_data) continue;
++#endif
+ 
+ 		std::string path = FioGetDirectory(sp, sd);
+ 		num += ScanPath(this, extension, OTTD2FS(path), path.size(), recursive);
+@@ -1188,11 +1402,23 @@ uint FileScanner::Scan(std::string_view extension, Subdirectory sd, bool tars, b
+ 
+ 	switch (sd) {
+ 		case Subdirectory::Baseset:
++#ifdef __vita__
++			if (_vita_has_old_gm || (tars && !_tar_filelist[Subdirectory::OldGm].empty())) {
++				num += this->Scan(extension, Subdirectory::OldGm, tars, recursive);
++			}
++			[[fallthrough]];
++		case Subdirectory::NewGrf:
++			if (_vita_has_old_data || (tars && !_tar_filelist[Subdirectory::OldData].empty())) {
++				num += this->Scan(extension, Subdirectory::OldData, tars, recursive);
++			}
++			break;
++#else
+ 			num += this->Scan(extension, Subdirectory::OldGm, tars, recursive);
+ 			[[fallthrough]];
+ 		case Subdirectory::NewGrf:
+ 			num += this->Scan(extension, Subdirectory::OldData, tars, recursive);
+ 			break;
++#endif
+ 
+ 		default: break;
+ 	}
+diff --git a/src/fileio_func.h b/src/fileio_func.h
+index 5caff43..578c17b 100644
+--- a/src/fileio_func.h
++++ b/src/fileio_func.h
+@@ -14,6 +14,9 @@
+ #include "fileio_type.h"
+ 
+ std::optional<FileHandle> FioFOpenFile(std::string_view filename, std::string_view mode, Subdirectory subdir, size_t *filesize = nullptr);
++#ifdef __vita__
++bool FioResolveReadLocation(std::string_view filename, Subdirectory subdir, std::string &disk_path, size_t &offset, size_t &size);
++#endif
+ bool FioCheckFileExists(std::string_view filename, Subdirectory subdir);
+ std::string FioFindFullPath(Subdirectory subdir, std::string_view filename);
+ std::string FioGetDirectory(Searchpath sp, Subdirectory subdir);
 diff --git a/src/fontcache/freetypefontcache.cpp b/src/fontcache/freetypefontcache.cpp
-index a7902f6..ec4e60d 100644
+index a7902f6..142ab3c 100644
 --- a/src/fontcache/freetypefontcache.cpp
 +++ b/src/fontcache/freetypefontcache.cpp
 @@ -17,6 +17,7 @@
@@ -3562,7 +3776,90 @@ index a7902f6..ec4e60d 100644
  #include "../zoom_func.h"
  #include "../../os/unix/font_unix.h"
  #include "truetypefontcache.h"
-@@ -269,6 +270,14 @@ public:
+@@ -34,12 +35,19 @@
+ class FreeTypeFontCache : public TrueTypeFontCache {
+ private:
+ 	FT_Face face;  ///< The font face associated with this font.
++#ifdef __vita__
++	std::unique_ptr<char[]> font_data; ///< In-RAM copy of the TTF so glyph loads avoid encrypted app0: seeks.
++#endif
+ 
+ 	void SetFontSize(int pixels);
+ 	const Sprite *InternalGetGlyph(GlyphID key, bool aa) override;
+ 
+ public:
++#ifdef __vita__
++	FreeTypeFontCache(FontSize fs, FT_Face face, int pixels, std::unique_ptr<char[]> font_data = nullptr);
++#else
+ 	FreeTypeFontCache(FontSize fs, FT_Face face, int pixels);
++#endif
+ 	~FreeTypeFontCache() override;
+ 	void ClearFontCache() override;
+ 	GlyphID MapCharToGlyph(char32_t key, bool allow_fallback = true) override;
+@@ -54,7 +62,12 @@ public:
+  * @param face   The font that has to be loaded.
+  * @param pixels The number of pixels this font should be high.
+  */
++#ifdef __vita__
++FreeTypeFontCache::FreeTypeFontCache(FontSize fs, FT_Face face, int pixels, std::unique_ptr<char[]> font_data) :
++	TrueTypeFontCache(fs, pixels), face(face), font_data(std::move(font_data))
++#else
+ FreeTypeFontCache::FreeTypeFontCache(FontSize fs, FT_Face face, int pixels) : TrueTypeFontCache(fs, pixels), face(face)
++#endif
+ {
+ 	assert(face != nullptr);
+ 
+@@ -241,6 +254,29 @@ public:
+ 		if (auto ptr = std::any_cast<int32_t>(&os_handle)) {
+ 			index = *ptr;
+ 		}
++#ifdef __vita__
++		std::unique_ptr<char[]> font_data;
++		auto TryLoadMemoryFace = [&](const std::string &path, int32_t face_index) -> FT_Error {
++			size_t len = 0;
++			auto mem = ReadFileToMem(path, len, 32 * 1024 * 1024);
++			if (mem == nullptr || len == 0) return FT_Err_Cannot_Open_Resource;
++			FT_Error err = FT_New_Memory_Face(_ft_library, reinterpret_cast<const FT_Byte *>(mem.get()), static_cast<FT_Long>(len), face_index, &face);
++			if (err == FT_Err_Ok) {
++				font_data = std::move(mem);
++			}
++			return err;
++		};
++
++		FT_Error error = TryLoadMemoryFace(font_name, index);
++
++		if (error != FT_Err_Ok) {
++			/* Check if font is a relative filename in one of our search-paths. */
++			std::string full_font = FioFindFullPath(Subdirectory::Base, font_name);
++			if (!full_font.empty()) {
++				error = TryLoadMemoryFace(full_font, 0);
++			}
++		}
++#else
+ 		FT_Error error = FT_New_Face(_ft_library, font_name.c_str(), index, &face);
+ 
+ 		if (error != FT_Err_Ok) {
+@@ -250,6 +286,7 @@ public:
+ 				error = FT_New_Face(_ft_library, full_font.c_str(), 0, &face);
+ 			}
+ 		}
++#endif
+ 
+ #ifdef WITH_FONTCONFIG
+ 		/* If allowed to search, try loading based on font face name (OS-wide fonts). */
+@@ -261,7 +298,11 @@ public:
+ 			return nullptr;
+ 		}
+ 
++#ifdef __vita__
++		return LoadFont(fs, face, font_name, GetFontCacheFontSize(fs), std::move(font_data));
++#else
+ 		return LoadFont(fs, face, font_name, GetFontCacheFontSize(fs));
++#endif
+ 	}
+ 
+ 	bool FindFallbackFont(const std::string &language_isocode, class MissingGlyphSearcher *callback) const override
+@@ -269,12 +310,24 @@ public:
  #ifdef WITH_FONTCONFIG
  		if (FontConfigFindFallbackFont(language_isocode, callback)) return true;
  #endif /* WITH_FONTCONFIG */
@@ -3577,6 +3874,28 @@ index a7902f6..ec4e60d 100644
  
  		return false;
  	}
+ 
+ private:
++#ifdef __vita__
++	static std::unique_ptr<FontCache> LoadFont(FontSize fs, FT_Face face, std::string_view font_name, uint size, std::unique_ptr<char[]> font_data = nullptr)
++#else
+ 	static std::unique_ptr<FontCache> LoadFont(FontSize fs, FT_Face face, std::string_view font_name, uint size)
++#endif
+ 	{
+ 		Debug(Facility::Fontcache, Severity::Warning, "Requested '{}', using '{} {}'", font_name, face->family_name, face->style_name);
+ 
+@@ -305,7 +358,11 @@ private:
+ 			return nullptr;
+ 		}
+ 
++#ifdef __vita__
++		return std::make_unique<FreeTypeFontCache>(fs, face, size, std::move(font_data));
++#else
+ 		return std::make_unique<FreeTypeFontCache>(fs, face, size);
++#endif
+ 	}
+ 
+ private:
 diff --git a/src/gfx.cpp b/src/gfx.cpp
 index ccb55bf..c12373f 100644
 --- a/src/gfx.cpp
@@ -3669,6 +3988,281 @@ index 6ddfc32..e571c5a 100644
  
  static_assert(sizeof(Colour) == sizeof(uint32_t));
  
+diff --git a/src/gfxinit.cpp b/src/gfxinit.cpp
+index 9b97434..ac5f976 100644
+--- a/src/gfxinit.cpp
++++ b/src/gfxinit.cpp
+@@ -22,6 +22,13 @@
+ #include "base_media_func.h"
+ #include "base_media_graphics.h"
+ #include "base_media_sounds.h"
++#include "gfxinit.h"
++#ifdef __vita__
++#include <psp2/io/stat.h>
++#include <unordered_map>
++#include "core/string_consumer.hpp"
++#include "string_func.h"
++#endif
+ 
+ #include "table/sprites.h"
+ 
+@@ -415,6 +422,177 @@ void GraphicsSet::CopyCompatibleConfig(const GraphicsSet &src)
+ 	dest_cfg.CopyParams(*src_cfg);
+ }
+ 
++static constexpr size_t MD5_READ_BUFFER_SIZE = 64 * 1024;
++
++static void ComputeStreamMD5(FileHandle &f, size_t size, MD5Hash &digest)
++{
++	Md5 checksum;
++	auto buffer = std::make_unique<uint8_t[]>(MD5_READ_BUFFER_SIZE);
++	size_t len;
++
++	while (size != 0 && (len = fread(buffer.get(), 1, std::min(size, MD5_READ_BUFFER_SIZE), f)) != 0) {
++		size -= len;
++		checksum.Append(buffer.get(), len);
++	}
++
++	checksum.Finish(digest);
++}
++
++#ifdef __vita__
++struct VitaMD5CacheEntry {
++	std::string disk_path;
++	size_t offset = 0;
++	size_t entry_size = 0;
++	bool grf_data_section_only = false;
++	uint64_t disk_size = 0;
++	uint64_t mtime = 0;
++	MD5Hash hash{};
++};
++
++static std::unordered_map<std::string, VitaMD5CacheEntry> _vita_md5_cache;
++static bool _vita_md5_cache_loaded = false;
++static bool _vita_md5_cache_dirty = false;
++
++static uint64_t PackVitaDateTime(const SceDateTime &dt)
++{
++	return (static_cast<uint64_t>(dt.year) << 48) |
++			(static_cast<uint64_t>(dt.month & 0xF) << 44) |
++			(static_cast<uint64_t>(dt.day & 0x1F) << 39) |
++			(static_cast<uint64_t>(dt.hour & 0x1F) << 34) |
++			(static_cast<uint64_t>(dt.minute & 0x3F) << 28) |
++			(static_cast<uint64_t>(dt.second & 0x3F) << 22) |
++			static_cast<uint64_t>(dt.microsecond & 0x3FFFFF);
++}
++
++static std::string MakeVitaMD5CacheKey(std::string_view disk_path, size_t offset, size_t entry_size, bool grf_data_section_only)
++{
++	return fmt::format("{}|{}|{}|{}", disk_path, offset, entry_size, grf_data_section_only ? 1 : 0);
++}
++
++static void VitaLoadMD5Cache()
++{
++	if (_vita_md5_cache_loaded) return;
++	_vita_md5_cache_loaded = true;
++	if (_personal_dir.empty()) return;
++
++	size_t len = 0;
++	auto data = ReadFileToMem(_personal_dir + "vita_md5_cache.tsv", len, 4 * 1024 * 1024);
++	if (data == nullptr || len == 0) return;
++
++	std::string_view view(data.get(), len);
++	while (!view.empty()) {
++		size_t nl = view.find('\n');
++		std::string_view line = (nl == std::string_view::npos) ? view : view.substr(0, nl);
++		view = (nl == std::string_view::npos) ? std::string_view{} : view.substr(nl + 1);
++		if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
++		if (line.empty() || line[0] == '#') continue;
++
++		auto NextField = [&line]() -> std::optional<std::string_view> {
++			size_t tab = line.find('\t');
++			if (tab == std::string_view::npos) return std::nullopt;
++			std::string_view field = line.substr(0, tab);
++			line.remove_prefix(tab + 1);
++			return field;
++		};
++
++		auto f_ver = NextField();
++		auto f_off = NextField();
++		auto f_esize = NextField();
++		auto f_grf = NextField();
++		auto f_dsize = NextField();
++		auto f_mtime = NextField();
++		auto f_hex = NextField();
++		if (!f_ver || !f_off || !f_esize || !f_grf || !f_dsize || !f_mtime || !f_hex || line.empty()) continue;
++		if (*f_ver != "1") continue;
++
++		auto off = ParseInteger<size_t>(*f_off, 10);
++		auto esize = ParseInteger<size_t>(*f_esize, 10);
++		auto grf = ParseInteger<uint8_t>(*f_grf, 10);
++		auto dsize = ParseInteger<uint64_t>(*f_dsize, 10);
++		auto mtime = ParseInteger<uint64_t>(*f_mtime, 10);
++		MD5Hash hash{};
++		if (!off || !esize || !grf || !dsize || !mtime || !ConvertHexToBytes(*f_hex, hash)) continue;
++
++		VitaMD5CacheEntry entry;
++		entry.disk_path = std::string{line};
++		entry.offset = *off;
++		entry.entry_size = *esize;
++		entry.grf_data_section_only = (*grf != 0);
++		entry.disk_size = *dsize;
++		entry.mtime = *mtime;
++		entry.hash = hash;
++		_vita_md5_cache[MakeVitaMD5CacheKey(entry.disk_path, entry.offset, entry.entry_size, entry.grf_data_section_only)] = std::move(entry);
++	}
++}
++
++bool VitaComputeFileMD5(std::string_view filename, Subdirectory subdir, bool grf_data_section_only, MD5Hash &digest)
++{
++	std::string disk_path;
++	size_t offset = 0;
++	size_t entry_size = 0;
++	if (!FioResolveReadLocation(filename, subdir, disk_path, offset, entry_size)) return false;
++
++	SceIoStat st{};
++	if (sceIoGetstat(disk_path.c_str(), &st) < 0) return false;
++	uint64_t disk_size = static_cast<uint64_t>(st.st_size);
++	uint64_t mtime = PackVitaDateTime(st.st_mtime);
++
++	VitaLoadMD5Cache();
++	std::string key = MakeVitaMD5CacheKey(disk_path, offset, entry_size, grf_data_section_only);
++	if (auto it = _vita_md5_cache.find(key); it != _vita_md5_cache.end()) {
++		if (it->second.disk_size == disk_size && it->second.mtime == mtime) {
++			digest = it->second.hash;
++			return true;
++		}
++	}
++
++	auto f = FileHandle::Open(disk_path, "rb");
++	if (!f.has_value()) return false;
++	setvbuf(*f, nullptr, _IONBF, 0);
++
++	if (offset != 0 && fseek(*f, static_cast<long>(offset), SEEK_SET) < 0) return false;
++
++	size_t bytes_to_hash = entry_size;
++	if (grf_data_section_only) {
++		size_t data_len = GRFGetSizeOfDataSection(*f);
++		if (fseek(*f, static_cast<long>(offset), SEEK_SET) < 0) return false;
++		bytes_to_hash = std::min(entry_size, data_len);
++	}
++
++	ComputeStreamMD5(*f, bytes_to_hash, digest);
++
++	VitaMD5CacheEntry entry;
++	entry.disk_path = std::move(disk_path);
++	entry.offset = offset;
++	entry.entry_size = entry_size;
++	entry.grf_data_section_only = grf_data_section_only;
++	entry.disk_size = disk_size;
++	entry.mtime = mtime;
++	entry.hash = digest;
++	_vita_md5_cache[std::move(key)] = std::move(entry);
++	_vita_md5_cache_dirty = true;
++	return true;
++}
++
++void VitaSaveMD5Cache()
++{
++	if (!_vita_md5_cache_dirty || _personal_dir.empty()) return;
++
++	auto f = FileHandle::Open(_personal_dir + "vita_md5_cache.tsv", "wb");
++	if (!f.has_value()) return;
++	setvbuf(*f, nullptr, _IOFBF, 16 * 1024);
++
++	std::string out = "# OpenTTD Vita MD5 cache v1\n";
++	for (const auto &[k, e] : _vita_md5_cache) {
++		out += fmt::format("1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
++				e.offset, e.entry_size, e.grf_data_section_only ? 1 : 0,
++				e.disk_size, e.mtime, FormatArrayAsHex(e.hash), e.disk_path);
++	}
++	fwrite(out.data(), 1, out.size(), *f);
++	_vita_md5_cache_dirty = false;
++}
++#endif
++
+ /**
+  * Calculate and check the MD5 hash of the supplied GRF.
+  * @param file The file get the hash of.
+@@ -426,13 +604,23 @@ void GraphicsSet::CopyCompatibleConfig(const GraphicsSet &src)
+  */
+ /* static */ MD5File::ChecksumResult GraphicsSet::CheckMD5(const MD5File *file, Subdirectory subdir)
+ {
++#ifdef __vita__
++	MD5Hash digest;
++	if (!VitaComputeFileMD5(file->filename, subdir, true, digest)) return MD5File::ChecksumResult::NoFile;
++	return file->hash == digest ? MD5File::ChecksumResult::Match : MD5File::ChecksumResult::Mismatch;
++#else
+ 	size_t size = 0;
+ 	auto f = FioFOpenFile(file->filename, "rb", subdir, &size);
+ 	if (!f.has_value()) return MD5File::ChecksumResult::NoFile;
+ 
++	long start = ftell(*f);
+ 	size_t max = GRFGetSizeOfDataSection(*f);
++	if (start < 0 || fseek(*f, start, SEEK_SET) < 0) return MD5File::ChecksumResult::Mismatch;
+ 
+-	return file->CheckMD5(subdir, max);
++	MD5Hash digest;
++	ComputeStreamMD5(*f, std::min(size, max), digest);
++	return file->hash == digest ? MD5File::ChecksumResult::Match : MD5File::ChecksumResult::Mismatch;
++#endif
+ }
+ 
+ 
+@@ -447,23 +635,22 @@ void GraphicsSet::CopyCompatibleConfig(const GraphicsSet &src)
+  */
+ MD5File::ChecksumResult MD5File::CheckMD5(Subdirectory subdir, size_t max_size) const
+ {
++#ifdef __vita__
++	if (max_size == SIZE_MAX) {
++		MD5Hash digest;
++		if (!VitaComputeFileMD5(this->filename, subdir, false, digest)) return ChecksumResult::NoFile;
++		return this->hash == digest ? ChecksumResult::Match : ChecksumResult::Mismatch;
++	}
++#endif
+ 	size_t size;
+ 	auto f = FioFOpenFile(this->filename, "rb", subdir, &size);
+ 	if (!f.has_value()) return ChecksumResult::NoFile;
+ 
+-	size = std::min(size, max_size);
+-
+-	Md5 checksum;
+-	uint8_t buffer[1024];
++#ifdef __vita__
++	setvbuf(*f, nullptr, _IONBF, 0);
++#endif
+ 	MD5Hash digest;
+-	size_t len;
+-
+-	while ((len = fread(buffer, 1, (size > sizeof(buffer)) ? sizeof(buffer) : size, *f)) != 0 && size != 0) {
+-		size -= len;
+-		checksum.Append(buffer, len);
+-	}
+-
+-	checksum.Finish(digest);
++	ComputeStreamMD5(*f, std::min(size, max_size), digest);
+ 	return this->hash == digest ? ChecksumResult::Match : ChecksumResult::Mismatch;
+ }
+ 
+diff --git a/src/gfxinit.h b/src/gfxinit.h
+index 48da518..edebcb9 100644
+--- a/src/gfxinit.h
++++ b/src/gfxinit.h
+@@ -10,6 +10,14 @@
+ #ifndef GFXINIT_H
+ #define GFXINIT_H
+ 
++#include "fileio_type.h"
++#include "3rdparty/md5/md5.h"
++
+ void GfxLoadSprites();
+ 
++#ifdef __vita__
++bool VitaComputeFileMD5(std::string_view filename, Subdirectory subdir, bool grf_data_section_only, MD5Hash &digest);
++void VitaSaveMD5Cache();
++#endif
++
+ #endif /* GFXINIT_H */
 diff --git a/src/intro_gui.cpp b/src/intro_gui.cpp
 index 0214634..847272a 100644
 --- a/src/intro_gui.cpp
@@ -4016,11 +4610,72 @@ index 0c45b97..51caa03 100644
  	return NetworkRecvStatus::Okay;
  }
  
+diff --git a/src/newgrf_config.cpp b/src/newgrf_config.cpp
+index 98997eb..3dd544d 100644
+--- a/src/newgrf_config.cpp
++++ b/src/newgrf_config.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "stdafx.h"
+ #include "debug.h"
++#include "gfxinit.h"
+ #include "3rdparty/md5/md5.h"
+ #include "newgrf.h"
+ #include "network/network_func.h"
+@@ -255,8 +256,12 @@ size_t GRFGetSizeOfDataSection(FileHandle &f)
+  */
+ static bool CalcGRFMD5Sum(GRFConfig &config, Subdirectory subdir)
+ {
++#ifdef __vita__
++	return VitaComputeFileMD5(config.filename, subdir, true, config.ident.md5sum);
++#else
+ 	Md5 checksum;
+-	uint8_t buffer[1024];
++	static constexpr size_t BUF_SIZE = 64 * 1024;
++	auto buffer = std::make_unique<uint8_t[]>(BUF_SIZE);
+ 	size_t len, size;
+ 
+ 	/* open the file */
+@@ -271,13 +276,14 @@ static bool CalcGRFMD5Sum(GRFConfig &config, Subdirectory subdir)
+ 	}
+ 
+ 	/* calculate md5sum */
+-	while ((len = fread(buffer, 1, (size > sizeof(buffer)) ? sizeof(buffer) : size, *f)) != 0 && size != 0) {
++	while (size != 0 && (len = fread(buffer.get(), 1, std::min(size, BUF_SIZE), *f)) != 0) {
+ 		size -= len;
+-		checksum.Append(buffer, len);
++		checksum.Append(buffer.get(), len);
+ 	}
+ 	checksum.Finish(config.ident.md5sum);
+ 
+ 	return true;
++#endif
+ }
+ 
+ 
+@@ -559,6 +565,9 @@ void DoScanNewGRFFiles(NewGRFScanCallback *callback)
+ 	uint num = GRFFileScanner::DoScan();
+ 
+ 	Debug(Facility::Grf, Severity::Error, "Scan complete, found {} files", num);
++#ifdef __vita__
++	VitaSaveMD5Cache();
++#endif
+ 	std::ranges::sort(_all_grfs, GRFSorter);
+ 	NetworkAfterNewGRFScan();
+ 
 diff --git a/src/openttd.cpp b/src/openttd.cpp
-index f392064..0548d2e 100644
+index f392064..4542ef3 100644
 --- a/src/openttd.cpp
 +++ b/src/openttd.cpp
-@@ -55,6 +55,7 @@
+@@ -16,6 +16,7 @@
+ #include "mixer.h"
+ 
+ #include "fontcache.h"
++#include "gfxinit.h"
+ #include "error.h"
+ #include "error_func.h"
+ #include "gui.h"
+@@ -55,6 +56,7 @@
  #include "rail_gui.h"
  #include "core/backup_type.hpp"
  #include "hotkeys.h"
@@ -4028,18 +4683,23 @@ index f392064..0548d2e 100644
  #include "newgrf.h"
  #include "misc/getoptdata.h"
  #include "game/game.hpp"
-@@ -86,6 +87,10 @@
+@@ -86,6 +88,15 @@
  #	include <emscripten/html5.h>
  #endif
  
 +#ifdef __vita__
 +#	include <cstdio>
++#	include <psp2/kernel/processmgr.h>
++static inline unsigned long long VitaBootMs()
++{
++	return static_cast<unsigned long long>(sceKernelGetProcessTimeWide() / 1000);
++}
 +#endif
 +
  #include "safeguards.h"
  
  void CallLandscapeTick();
-@@ -397,6 +402,7 @@ struct AfterNewGRFScan : NewGRFScanCallback {
+@@ -397,6 +408,7 @@ struct AfterNewGRFScan : NewGRFScanCallback {
  		AI::Uninitialize(true);
  		LoadFromHighScore();
  		LoadHotkeysFromConfig();
@@ -4047,7 +4707,7 @@ index f392064..0548d2e 100644
  		WindowDesc::LoadFromConfig();
  
  		/* We have loaded the config, so we may possibly save it. */
-@@ -443,6 +449,7 @@ void PostMainLoop()
+@@ -443,6 +455,7 @@ void PostMainLoop()
  	if (_save_config) {
  		SaveToConfig();
  		SaveHotkeysToConfig();
@@ -4055,34 +4715,68 @@ index f392064..0548d2e 100644
  		WindowDesc::SaveToConfig();
  		SaveToHighScore();
  	}
-@@ -655,6 +662,10 @@ int openttd_main(std::span<std::string_view> arguments)
+@@ -655,6 +668,10 @@ int openttd_main(std::span<std::string_view> arguments)
  
  	DeterminePaths(arguments[0], only_local_path);
  	TarScanner::DoScan(TarScanner::Mode::Baseset);
 +#ifdef __vita__
-+	fmt::print(stderr, "[VITA] Boot: paths & tar scan done (rev={})\n", _openttd_revision);
++	fmt::print(stderr, "[VITA +{}ms] Boot: paths & tar scan done (rev={})\n", VitaBootMs(), _openttd_revision);
 +	fflush(stderr);
 +#endif
  
  	if (dedicated) Debug(Facility::Net, Severity::Notice, "Starting dedicated server, version {}", _openttd_revision);
  	if (_dedicated_forks && !dedicated) _dedicated_forks = false;
-@@ -740,6 +751,10 @@ int openttd_main(std::span<std::string_view> arguments)
+@@ -683,14 +700,27 @@ int openttd_main(std::span<std::string_view> arguments)
+ 
+ 	/* enumerate language files */
+ 	InitializeLanguagePacks();
++#ifdef __vita__
++	fmt::print(stderr, "[VITA +{}ms] Boot: languages initialized\n", VitaBootMs());
++	fflush(stderr);
++#endif
+ 
+ 	/* Initialize the font cache */
+ 	FontCache::LoadFontCaches(FONTSIZES_REQUIRED);
++#ifdef __vita__
++	fmt::print(stderr, "[VITA +{}ms] Boot: fonts loaded\n", VitaBootMs());
++	fflush(stderr);
++#endif
+ 
+ 	/* This must be done early, since functions use the SetWindowDirty* calls */
+ 	InitWindowSystem();
+ 
+ 	BaseGraphics::FindSets();
++#ifdef __vita__
++	VitaSaveMD5Cache();
++	fmt::print(stderr, "[VITA +{}ms] Boot: BaseGraphics::FindSets done\n", VitaBootMs());
++	fflush(stderr);
++#endif
+ 	bool valid_graphics_set;
+ 	if (!graphics_set.empty()) {
+ 		valid_graphics_set = BaseGraphics::SetSetByName(graphics_set);
+@@ -740,7 +770,15 @@ int openttd_main(std::span<std::string_view> arguments)
  	}
  
  	if (videodriver.empty() && !_ini_videodriver.empty()) videodriver = _ini_videodriver;
 +#ifdef __vita__
-+	fmt::print(stderr, "[VITA] Boot: starting video driver (blitter={})\n", BlitterFactory::GetCurrentBlitter()->GetName());
++	fmt::print(stderr, "[VITA +{}ms] Boot: starting video driver (blitter={})\n", VitaBootMs(), BlitterFactory::GetCurrentBlitter()->GetName());
 +	fflush(stderr);
 +#endif
  	DriverFactoryBase::SelectDriver(videodriver, Driver::Type::Video);
++#ifdef __vita__
++	fmt::print(stderr, "[VITA +{}ms] Boot: video driver ready\n", VitaBootMs());
++	fflush(stderr);
++#endif
  
  	InitializeSpriteSorter();
-@@ -783,17 +798,29 @@ int openttd_main(std::span<std::string_view> arguments)
+ 
+@@ -783,17 +821,37 @@ int openttd_main(std::span<std::string_view> arguments)
  	}
  
  	if (sounddriver.empty() && !_ini_sounddriver.empty()) sounddriver = _ini_sounddriver;
 +#ifdef __vita__
-+	fmt::print(stderr, "[VITA] Boot: starting sound & music drivers\n");
++	VitaSaveMD5Cache();
++	fmt::print(stderr, "[VITA +{}ms] Boot: starting sound & music drivers\n", VitaBootMs());
 +	fflush(stderr);
 +#endif
  	DriverFactoryBase::SelectDriver(sounddriver, Driver::Type::Sound);
@@ -4091,22 +4785,44 @@ index f392064..0548d2e 100644
  	DriverFactoryBase::SelectDriver(musicdriver, Driver::Type::Music);
  
 +#ifdef __vita__
-+	fmt::print(stderr, "[VITA] Boot: loading intro game\n");
++	fmt::print(stderr, "[VITA +{}ms] Boot: GenerateWorld(64x64)\n", VitaBootMs());
 +	fflush(stderr);
 +#endif
  	GenerateWorld(GWM_EMPTY, 64, 64); // Make the viewport initialization happy
++#ifdef __vita__
++	fmt::print(stderr, "[VITA +{}ms] Boot: loading intro game\n", VitaBootMs());
++	fflush(stderr);
++#endif
  	LoadIntroGame(false);
++#ifdef __vita__
++	VitaSaveMD5Cache();
++#endif
  
  	/* ScanNewGRFFiles now has control over the scanner. */
  	RequestNewGRFScan(scanner.release());
  
 +#ifdef __vita__
-+	fmt::print(stderr, "[VITA] Boot: entering MainLoop\n");
++	fmt::print(stderr, "[VITA +{}ms] Boot: entering MainLoop\n", VitaBootMs());
 +	fflush(stderr);
 +#endif
  	VideoDriver::GetInstance()->MainLoop();
  
  	PostMainLoop();
+@@ -1331,6 +1389,14 @@ void GameLoop()
+ 		ScanNewGRFFiles(_request_newgrf_scan_callback);
+ 		_request_newgrf_scan = false;
+ 		_request_newgrf_scan_callback = nullptr;
++#ifdef __vita__
++		static bool logged_first_scan = false;
++		if (!logged_first_scan) {
++			logged_first_scan = true;
++			fmt::print(stderr, "[VITA +{}ms] Boot: initial NewGRF scan complete\n", VitaBootMs());
++			fflush(stderr);
++		}
++#endif
+ 		/* In case someone closed the game during our scan, don't do anything else. */
+ 		if (_exit_game) return;
+ 	}
 diff --git a/src/os/unix/crashlog_unix.cpp b/src/os/unix/crashlog_unix.cpp
 index 78e07eb..b7fc9a0 100644
 --- a/src/os/unix/crashlog_unix.cpp
@@ -4309,7 +5025,7 @@ index aced77d..a5c2f6e 100644
 +}
 +#endif /* __vita__ */
 diff --git a/src/os/unix/unix_main.cpp b/src/os/unix/unix_main.cpp
-index 93b57fa..4374f27 100644
+index 93b57fa..ad29c23 100644
 --- a/src/os/unix/unix_main.cpp
 +++ b/src/os/unix/unix_main.cpp
 @@ -11,27 +11,111 @@
@@ -4363,7 +5079,7 @@ index 93b57fa..4374f27 100644
 +	if (freopen("ux0:data/OpenTTD/vita_boot.log", "a", stderr) != nullptr) {
 +		setvbuf(stderr, nullptr, _IOLBF, 4096);
 +	}
-+	fmt::print(stderr, "[VITA] OpenTTD boot started (heap={} MiB)\n", _newlib_heap_size_user / (1024 * 1024));
++	fmt::print(stderr, "[VITA +{}ms] OpenTTD boot started (heap={} MiB)\n", static_cast<unsigned long long>(sceKernelGetProcessTimeWide() / 1000), _newlib_heap_size_user / (1024 * 1024));
 +	fflush(stderr);
 +
 +	/* Initialize networking modules so online content (BaNaNaS) and multiplayer sockets work. */
@@ -4382,7 +5098,7 @@ index 93b57fa..4374f27 100644
 +		}
 +		netctl_inited = (sceNetCtlInit() >= 0);
 +	}
-+	fmt::print(stderr, "[VITA] Net init: loaded={} net={} netctl={}\n", net_loaded ? 1 : 0, net_inited ? 1 : 0, netctl_inited ? 1 : 0);
++	fmt::print(stderr, "[VITA +{}ms] Net init: loaded={} net={} netctl={}\n", static_cast<unsigned long long>(sceKernelGetProcessTimeWide() / 1000), net_loaded ? 1 : 0, net_inited ? 1 : 0, netctl_inited ? 1 : 0);
 +	fflush(stderr);
 +#endif
 +
@@ -4400,7 +5116,7 @@ index 93b57fa..4374f27 100644
 +	/* Keep runtime logging lean (errors/critical only) to avoid memory-card I/O stutters during gameplay. */
 +	params.emplace_back("-d");
 +	params.emplace_back("net=1");
-+	fmt::print(stderr, "[VITA] Entering openttd_main()\n");
++	fmt::print(stderr, "[VITA +{}ms] Entering openttd_main()\n", static_cast<unsigned long long>(sceKernelGetProcessTimeWide() / 1000));
 +	fflush(stderr);
 +#endif
  
@@ -6070,6 +6786,183 @@ index 0000000..1afa951
 +		w->StepSelection(delta);
 +	}
 +}
+diff --git a/src/random_access_file.cpp b/src/random_access_file.cpp
+index 9000c06..73d1da2 100644
+--- a/src/random_access_file.cpp
++++ b/src/random_access_file.cpp
+@@ -22,12 +22,22 @@
+  * @param filename Name of the file at the disk.
+  * @param subdir   The sub directory to search this file in.
+  */
+-RandomAccessFile::RandomAccessFile(std::string_view filename, Subdirectory subdir) : filename(filename)
++RandomAccessFile::RandomAccessFile(std::string_view filename, Subdirectory subdir) :
++	filename(filename),
++	pos(0),
++	buffer_start(std::make_unique<uint8_t[]>(RandomAccessFile::BUFFER_SIZE)),
++	buffer(this->buffer_start.get()),
++	buffer_end(this->buffer_start.get())
+ {
+ 	size_t file_size;
+ 	this->file_handle = FioFOpenFile(filename, "rb", subdir, &file_size);
+ 	if (!this->file_handle.has_value()) UserError("Cannot open file '{}'", filename);
+ 
++#ifdef __vita__
++	/* RandomAccessFile maintains its own 64 KiB read buffer; bypass VitaSDK's 1 KiB stdio buffer. */
++	setvbuf(*this->file_handle, nullptr, _IONBF, 0);
++#endif
++
+ 	/* When files are in a tar-file, the begin of the file might not be at 0. */
+ 	long pos = ftell(*this->file_handle);
+ 	if (pos < 0) UserError("Cannot read file '{}'", filename);
+@@ -91,13 +101,21 @@ void RandomAccessFile::SeekTo(size_t pos, int mode)
+ {
+ 	if (mode == SEEK_CUR) pos += this->GetPos();
+ 
++	/* Reuse already-buffered data when the target falls inside the active read window. */
++	size_t buf_len = static_cast<size_t>(this->buffer_end - this->buffer_start.get());
++	size_t buf_start_pos = this->pos - buf_len;
++	if (buf_len > 0 && pos >= buf_start_pos && pos <= this->pos) {
++		this->buffer = this->buffer_start.get() + (pos - buf_start_pos);
++		return;
++	}
++
+ 	this->pos = pos;
+ 	if (fseek(*this->file_handle, this->pos, SEEK_SET) < 0) {
+ 		Debug(Facility::Misc, Severity::Critical, "Seeking in {} failed", this->filename);
+ 	}
+ 
+ 	/* Reset the buffer, so the next ReadByte will read bytes from the file. */
+-	this->buffer = this->buffer_end = this->buffer_start;
++	this->buffer = this->buffer_end = this->buffer_start.get();
+ }
+ 
+ /**
+@@ -107,10 +125,10 @@ void RandomAccessFile::SeekTo(size_t pos, int mode)
+ uint8_t RandomAccessFile::ReadByte()
+ {
+ 	if (this->buffer == this->buffer_end) {
+-		this->buffer = this->buffer_start;
++		this->buffer = this->buffer_start.get();
+ 		size_t size = fread(this->buffer, 1, RandomAccessFile::BUFFER_SIZE, *this->file_handle);
+ 		this->pos += size;
+-		this->buffer_end = this->buffer_start + size;
++		this->buffer_end = this->buffer_start.get() + size;
+ 
+ 		if (size == 0) return 0;
+ 	}
+@@ -145,7 +163,7 @@ uint32_t RandomAccessFile::ReadDword()
+ void RandomAccessFile::ReadBlock(void *ptr, size_t size)
+ {
+ 	if (this->buffer != this->buffer_end) {
+-		size_t to_copy = std::min<size_t>(size, this->buffer_end - this->buffer);
++		size_t to_copy = std::min<size_t>(size, static_cast<size_t>(this->buffer_end - this->buffer));
+ 		std::copy_n(this->buffer, to_copy, static_cast<uint8_t *>(ptr));
+ 		this->buffer += to_copy;
+ 		size -= to_copy;
+@@ -153,6 +171,18 @@ void RandomAccessFile::ReadBlock(void *ptr, size_t size)
+ 		ptr = static_cast<char *>(ptr) + to_copy;
+ 	}
+ 
++	if (size < RandomAccessFile::BUFFER_SIZE) {
++		this->buffer = this->buffer_start.get();
++		size_t read = fread(this->buffer, 1, RandomAccessFile::BUFFER_SIZE, *this->file_handle);
++		this->pos += read;
++		this->buffer_end = this->buffer_start.get() + read;
++		size_t to_copy = std::min(size, read);
++		std::copy_n(this->buffer, to_copy, static_cast<uint8_t *>(ptr));
++		this->buffer += to_copy;
++		return;
++	}
++
++	this->buffer = this->buffer_end = this->buffer_start.get();
+ 	this->pos += fread(ptr, 1, size, *this->file_handle);
+ }
+ 
+@@ -163,10 +193,27 @@ void RandomAccessFile::ReadBlock(void *ptr, size_t size)
+ void RandomAccessFile::SkipBytes(size_t n)
+ {
+ 	assert(this->buffer_end >= this->buffer);
+-	size_t remaining = this->buffer_end - this->buffer;
++	size_t remaining = static_cast<size_t>(this->buffer_end - this->buffer);
+ 	if (n <= remaining) {
+ 		this->buffer += n;
+-	} else {
+-		this->SeekTo(n, SEEK_CUR);
++		return;
+ 	}
++
++	/* Keep sequential skips within one buffer length on the buffered read path (zero fseek syscalls). */
++	size_t extra = n - remaining;
++	if (extra < RandomAccessFile::BUFFER_SIZE) {
++		size_t target = this->pos + extra;
++		this->buffer = this->buffer_start.get();
++		size_t read = fread(this->buffer, 1, RandomAccessFile::BUFFER_SIZE, *this->file_handle);
++		this->pos += read;
++		this->buffer_end = this->buffer_start.get() + read;
++		if (extra <= read) {
++			this->buffer = this->buffer_start.get() + extra;
++			return;
++		}
++		this->SeekTo(target, SEEK_SET);
++		return;
++	}
++
++	this->SeekTo(n, SEEK_CUR);
+ }
+diff --git a/src/random_access_file_type.h b/src/random_access_file_type.h
+index b054624..f1db6a5 100644
+--- a/src/random_access_file_type.h
++++ b/src/random_access_file_type.h
+@@ -21,7 +21,11 @@
+  */
+ class RandomAccessFile {
+ 	/** The number of bytes to allocate for the buffer. */
+-	static constexpr int BUFFER_SIZE = 512;
++#ifdef __vita__
++	static constexpr size_t BUFFER_SIZE = 64 * 1024;
++#else
++	static constexpr size_t BUFFER_SIZE = 4 * 1024;
++#endif
+ 
+ 	std::string filename;            ///< Full name of the file; relative path to subdir plus the extension of the file.
+ 	std::string simplified_filename; ///< Simplified lowercase name of the file; only the name, no path or extension.
+@@ -31,9 +35,9 @@ class RandomAccessFile {
+ 	size_t start_pos; ///< Start position of file. May be non-zero if file is within a tar file.
+ 	size_t end_pos; ///< End position of file.
+ 
+-	uint8_t *buffer;                    ///< Current position within the local buffer.
+-	uint8_t *buffer_end;                ///< Last valid byte of buffer.
+-	uint8_t buffer_start[BUFFER_SIZE];  ///< Local buffer when read from file.
++	std::unique_ptr<uint8_t[]> buffer_start; ///< Local buffer when read from file.
++	uint8_t *buffer;                         ///< Current position within the local buffer.
++	uint8_t *buffer_end;                     ///< Last valid byte of buffer.
+ 
+ public:
+ 	RandomAccessFile(std::string_view filename, Subdirectory subdir);
+diff --git a/src/saveload/saveload.cpp b/src/saveload/saveload.cpp
+index f4895d0..d0bb529 100644
+--- a/src/saveload/saveload.cpp
++++ b/src/saveload/saveload.cpp
+@@ -2411,6 +2411,9 @@ struct FileReader : LoadFilter {
+ 	 */
+ 	FileReader(FileHandle &&file) : LoadFilter(nullptr), file(std::move(file)), begin(ftell(*this->file))
+ 	{
++#ifdef __vita__
++		setvbuf(*this->file, nullptr, _IOFBF, 64 * 1024);
++#endif
+ 	}
+ 
+ 	/** Make sure everything is cleaned up. */
+@@ -2448,6 +2451,9 @@ struct FileWriter : SaveFilter {
+ 	 */
+ 	FileWriter(FileHandle &&file) : SaveFilter(nullptr), file(std::move(file))
+ 	{
++#ifdef __vita__
++		setvbuf(*this->file, nullptr, _IOFBF, 64 * 1024);
++#endif
+ 	}
+ 
+ 	/** Make sure everything is cleaned up. */
 diff --git a/src/screenshot_png.cpp b/src/screenshot_png.cpp
 index 2d18d96..2ec11cc 100644
 --- a/src/screenshot_png.cpp
@@ -6191,20 +7084,42 @@ index d125c64..7c0dbd2 100644
  #endif
  
 diff --git a/src/strings.cpp b/src/strings.cpp
-index 0fd8990..522d489 100644
+index 0fd8990..9cedc5f 100644
 --- a/src/strings.cpp
 +++ b/src/strings.cpp
-@@ -42,6 +42,9 @@
+@@ -42,6 +42,10 @@
  
  #include "table/strings.h"
  #include "table/control_codes.h"
 +#ifdef __vita__
 +#include <psp2/io/dirent.h>
++#include <psp2/io/fcntl.h>
 +#endif
  #include "3rdparty/fmt/std.h"
  
  #include "strings_internal.h"
-@@ -2220,6 +2223,39 @@ static bool GetLanguageFileHeader(const std::string &file, LanguagePackHeader *h
+@@ -2199,12 +2203,20 @@ const LanguageMetadata *GetLanguage(GRFLanguage newgrflangid)
+  */
+ static bool GetLanguageFileHeader(const std::string &file, LanguagePackHeader *hdr)
+ {
++#ifdef __vita__
++	SceUID fd = sceIoOpen(file.c_str(), SCE_O_RDONLY, 0);
++	if (fd < 0) return false;
++	int read_bytes = sceIoRead(fd, hdr, sizeof(*hdr));
++	sceIoClose(fd);
++	bool ret = (read_bytes == static_cast<int>(sizeof(*hdr))) && hdr->IsValid();
++#else
+ 	auto f = FileHandle::Open(file, "rb");
+ 	if (!f.has_value()) return false;
+ 
+ 	size_t read = fread(hdr, sizeof(*hdr), 1, *f);
+ 
+ 	bool ret = read == 1 && hdr->IsValid();
++#endif
+ 
+ 	/* Convert endianness for the windows language ID */
+ 	if (ret) {
+@@ -2220,6 +2232,39 @@ static bool GetLanguageFileHeader(const std::string &file, LanguagePackHeader *h
   */
  static void FillLanguageList(const std::string &path)
  {
@@ -6245,7 +7160,7 @@ index 0fd8990..522d489 100644
  	for (const auto &dir_entry : std::filesystem::directory_iterator(OTTD2FS(path), error_code)) {
  		if (!dir_entry.is_regular_file()) continue;
 diff --git a/src/tests/CMakeLists.txt b/src/tests/CMakeLists.txt
-index 32715c4..4bafb08 100644
+index 32715c4..0ade437 100644
 --- a/src/tests/CMakeLists.txt
 +++ b/src/tests/CMakeLists.txt
 @@ -1,6 +1,7 @@
@@ -6256,6 +7171,14 @@ index 32715c4..4bafb08 100644
      enum_over_optimisation.cpp
      flatset_type.cpp
      history_func.cpp
+@@ -10,6 +11,7 @@ add_test_files(
+     mock_fontcache.h
+     mock_spritecache.cpp
+     mock_spritecache.h
++    random_access_file.cpp
+     string_builder.cpp
+     string_consumer.cpp
+     string_inplace.cpp
 diff --git a/src/tests/controller.cpp b/src/tests/controller.cpp
 new file mode 100644
 index 0000000..445ff69
@@ -6408,6 +7331,125 @@ index 0000000..445ff69
 +
 +	/* Single-item ring always selects 0 when outside deadzone */
 +	CHECK(RadialSectorFromStick(-1.0f, 0.5f, 1, 18, false) == 0u);
++}
+diff --git a/src/tests/random_access_file.cpp b/src/tests/random_access_file.cpp
+new file mode 100644
+index 0000000..41b0678
+--- /dev/null
++++ b/src/tests/random_access_file.cpp
+@@ -0,0 +1,113 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file random_access_file.cpp Tests for RandomAccessFile buffered seek/read/skip invariants. */
++
++#include "../stdafx.h"
++#include "../3rdparty/catch2/catch.hpp"
++
++#include "../fileio_func.h"
++#include "../random_access_file_type.h"
++
++#include <cstdio>
++#include <filesystem>
++#include <vector>
++
++#include "../safeguards.h"
++
++static uint8_t PatternByte(size_t idx)
++{
++	return static_cast<uint8_t>((idx * 131u + 17u) & 0xFFu);
++}
++
++TEST_CASE("RandomAccessFile buffered seek, skip, and block reads")
++{
++	constexpr size_t FILE_SIZE = 20000;
++	std::filesystem::path tmp_path = std::filesystem::temp_directory_path() / "openttd_raf_unit_test.bin";
++	{
++		auto fh = FileHandle::Open(tmp_path.string(), "wb");
++		REQUIRE(fh.has_value());
++		std::vector<uint8_t> data(FILE_SIZE);
++		for (size_t i = 0; i < FILE_SIZE; ++i) data[i] = PatternByte(i);
++		REQUIRE(fwrite(data.data(), 1, data.size(), *fh) == FILE_SIZE);
++	}
++
++	struct Cleanup {
++		std::filesystem::path p;
++		std::vector<Searchpath> saved_sp;
++		~Cleanup()
++		{
++			_valid_searchpaths = std::move(saved_sp);
++			std::error_code ec;
++			std::filesystem::remove(p, ec);
++		}
++	} cleanup{tmp_path, _valid_searchpaths};
++
++	if (_valid_searchpaths.empty()) {
++		_valid_searchpaths.push_back(Searchpath::WorkingDir);
++	}
++
++	RandomAccessFile raf(tmp_path.string(), Subdirectory::None);
++	CHECK(raf.GetStartPos() == 0);
++	CHECK(raf.GetEndPos() == FILE_SIZE);
++	CHECK(raf.GetPos() == 0);
++
++	/* Populate buffer and test backward/forward in-buffer seeks. */
++	CHECK(raf.ReadByte() == PatternByte(0));
++	CHECK(raf.ReadByte() == PatternByte(1));
++	CHECK(raf.GetPos() == 2);
++
++	raf.SeekTo(0, SEEK_SET);
++	CHECK(raf.GetPos() == 0);
++	CHECK(raf.ReadByte() == PatternByte(0));
++
++	raf.SeekTo(1024, SEEK_SET);
++	CHECK(raf.GetPos() == 1024);
++	CHECK(raf.ReadByte() == PatternByte(1024));
++
++	/* Seek to exact end of first 4 KiB buffer, then read next byte and seek back into buffer. */
++	raf.SeekTo(4096, SEEK_SET);
++	CHECK(raf.GetPos() == 4096);
++	CHECK(raf.ReadByte() == PatternByte(4096));
++	raf.SeekTo(4096, SEEK_SET);
++	CHECK(raf.ReadByte() == PatternByte(4096));
++
++	/* SkipBytes crossing a buffer boundary without losing position. */
++	raf.SeekTo(4000, SEEK_SET);
++	raf.SkipBytes(250);
++	CHECK(raf.GetPos() == 4250);
++	CHECK(raf.ReadByte() == PatternByte(4250));
++
++	/* Small ReadBlock crossing boundary + subsequent backward seek inside new buffer. */
++	raf.SeekTo(8180, SEEK_SET);
++	uint8_t small_buf[64]{};
++	raf.ReadBlock(small_buf, sizeof(small_buf));
++	CHECK(raf.GetPos() == 8180 + sizeof(small_buf));
++	for (size_t i = 0; i < sizeof(small_buf); ++i) {
++		REQUIRE(small_buf[i] == PatternByte(8180 + i));
++	}
++	raf.SeekTo(8200, SEEK_SET);
++	CHECK(raf.ReadByte() == PatternByte(8200));
++
++	/* Large ReadBlock (> BUFFER_SIZE) must invalidate cached window so subsequent seeks never return stale data. */
++	raf.SeekTo(100, SEEK_SET);
++	std::vector<uint8_t> large_buf(9000);
++	raf.ReadBlock(large_buf.data(), large_buf.size());
++	CHECK(raf.GetPos() == 9100);
++	for (size_t i = 0; i < large_buf.size(); ++i) {
++		REQUIRE(large_buf[i] == PatternByte(100 + i));
++	}
++	raf.SeekTo(5000, SEEK_SET);
++	CHECK(raf.GetPos() == 5000);
++	CHECK(raf.ReadByte() == PatternByte(5000));
++
++	/* SkipBytes beyond remaining file size should position accurately at/past EOF. */
++	raf.SeekTo(FILE_SIZE - 10, SEEK_SET);
++	raf.SkipBytes(20);
++	CHECK(raf.AtEndOfFile());
++	CHECK(raf.GetPos() == FILE_SIZE + 10);
 +}
 diff --git a/src/toolbar_gui.cpp b/src/toolbar_gui.cpp
 index 2fde868..cf2ce9f 100644
@@ -6846,6 +7888,39 @@ index 6d22d63..7c08fec 100644
  };
  
  #endif /* VIDEO_SDL_H */
+diff --git a/src/viewport.cpp b/src/viewport.cpp
+index 1ef83d7..b37fcae 100644
+--- a/src/viewport.cpp
++++ b/src/viewport.cpp
+@@ -82,6 +82,7 @@
+ #include "window_func.h"
+ #include "tilehighlight_func.h"
+ #include "window_gui.h"
++#include "controller.h"
+ #include "linkgraph/linkgraph_gui.h"
+ #include "viewport_kdtree.h"
+ #include "town_kdtree.h"
+@@ -279,6 +280,9 @@ static void DoSetViewportPosition(Window::IteratorToFront it, int left, int top,
+ {
+ 	for (; !it.IsEnd(); ++it) {
+ 		const Window *w = *it;
++		/* Skip the hidden top toolbar so panning scrolls and redraws the top strip normally. */
++		if (w->window_class == WindowClass::MainToolbar && IsMainToolbarHidden()) continue;
++
+ 		if (left + width > w->left &&
+ 				w->left + w->width > left &&
+ 				top + height > w->top &&
+@@ -308,6 +312,10 @@ static void DoSetViewportPosition(Window::IteratorToFront it, int left, int top,
+ 				return;
+ 			}
+ 
++			if (w->window_class == WindowClass::RadialMenu) {
++				/* Radial menu has transparent corners; redraw the covered rect so the map behind it stays fresh. */
++				RedrawScreenRect(left, top, left + width, top + height);
++			}
+ 			return;
+ 		}
+ 	}
 diff --git a/src/widgets/CMakeLists.txt b/src/widgets/CMakeLists.txt
 index a69f7e7..5c5c96c 100644
 --- a/src/widgets/CMakeLists.txt
