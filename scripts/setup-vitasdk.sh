@@ -17,7 +17,7 @@ export VITASDK="$VITASDK_DIR"
 export PATH="$VITASDK/bin:$PATH"
 
 VDPM_NONINTERACTIVE=1 "$VITASDK/bin/vdpm" install \
-    sdl2 sdl3 zlib xz libpng freetype curl opusfile
+    zlib xz libpng freetype curl opusfile
 
 # Relocate hardcoded /usr/local/vitasdk prefix in CI-built CMake and pkg-config files
 if [[ "$VITASDK" != "/usr/local/vitasdk" ]]; then

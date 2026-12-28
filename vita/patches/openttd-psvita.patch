@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index a6dc5d8..419fb3d 100644
+index a6dc5d8..53a10cf 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -18,6 +18,11 @@ if(NOT CMAKE_BUILD_TYPE)
@@ -43,7 +43,15 @@ index a6dc5d8..419fb3d 100644
      find_package(unofficial-breakpad NO_MODULE)
  endif()
  
-@@ -152,8 +161,10 @@ if(NOT OPTION_DEDICATED)
+@@ -147,13 +156,17 @@ if(NOT OPTION_DEDICATED)
+         find_package(Allegro)
+         if(NOT APPLE)
+             find_package(Freetype)
+-            find_package(SDL2)
++            if(NOT VITA)
++                find_package(SDL2)
++            endif()
+             find_package(Fluidsynth)
              if(Freetype_FOUND)
                  find_package(Fontconfig)
              endif()
@@ -56,7 +64,7 @@ index a6dc5d8..419fb3d 100644
          endif()
      endif()
      find_package(OpusFile)
-@@ -170,7 +181,7 @@ if(APPLE)
+@@ -170,7 +183,7 @@ if(APPLE)
      find_library(QUARTZCORE_LIBRARY QuartzCore)
  endif()
  
@@ -65,7 +73,16 @@ index a6dc5d8..419fb3d 100644
      find_package(OpenGL COMPONENTS OpenGL)
  endif()
  
-@@ -244,7 +255,9 @@ include(MSVCFilters)
+@@ -188,7 +201,7 @@ check_ipo_supported(RESULT IPO_FOUND)
+ show_options()
+ 
+ if(UNIX AND NOT APPLE AND NOT OPTION_DEDICATED)
+-    if(NOT SDL2_FOUND AND NOT ALLEGRO_FOUND)
++    if(NOT VITA AND NOT SDL2_FOUND AND NOT ALLEGRO_FOUND)
+         message(FATAL_ERROR "SDL2 or Allegro is required for this platform")
+     endif()
+     if(HARFBUZZ_FOUND AND NOT ICU_I18N_FOUND)
+@@ -244,7 +257,9 @@ include(MSVCFilters)
  
  add_library(openttd_lib OBJECT ${GENERATED_SOURCE_FILES})
  add_executable(openttd WIN32)
@@ -76,7 +93,7 @@ index a6dc5d8..419fb3d 100644
  set_target_properties(openttd PROPERTIES OUTPUT_NAME "${BINARY_NAME}")
  # All other files are added via target_sources()
  
-@@ -288,19 +301,37 @@ target_link_libraries(openttd
+@@ -288,19 +303,49 @@ target_link_libraries(openttd
      openttd::basesets
  )
  
@@ -101,6 +118,18 @@ index a6dc5d8..419fb3d 100644
 +    target_link_options(openttd PRIVATE -Wl,-u,pthread_cancel)
 +    target_link_libraries(openttd_lib
 +        pthread
++        SceGxm_stub
++        SceDisplay_stub
++        SceCtrl_stub
++        SceTouch_stub
++        SceAudio_stub
++        SceCommonDialog_stub
++        SceIme_stub
++        SceAppUtil_stub
++        SceHid_stub
++        SceProcessmgr_stub
++        SceSysmem_stub
++        SceShaccCg_stub_weak
 +        SceNet_stub
 +        SceNetCtl_stub
 +        ScePower_stub
@@ -120,7 +149,7 @@ index a6dc5d8..419fb3d 100644
      set_target_properties(openttd PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE True)
      set_target_properties(openttd PROPERTIES INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL True)
      set_target_properties(openttd PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO True)
-@@ -315,7 +346,9 @@ link_package(LZO)
+@@ -315,7 +360,9 @@ link_package(LZO)
  
  if(NOT WIN32 AND NOT EMSCRIPTEN)
      link_package(CURL ENCOURAGED)
@@ -131,7 +160,7 @@ index a6dc5d8..419fb3d 100644
  endif()
  
  if(NOT EMSCRIPTEN)
-@@ -345,6 +378,12 @@ if(NOT OPTION_DEDICATED)
+@@ -345,6 +392,12 @@ if(NOT OPTION_DEDICATED)
      endif()
  endif()
  
@@ -144,7 +173,7 @@ index a6dc5d8..419fb3d 100644
  include(3rdparty/llvm/CheckAtomic)
  
  if(APPLE)
-@@ -465,7 +504,13 @@ endif()
+@@ -465,7 +518,13 @@ endif()
  
  enable_testing()
  
@@ -3856,6 +3885,25 @@ index 89a5193..24ffce1 100644
 +#endif
  }
  #endif
+diff --git a/src/driver.cpp b/src/driver.cpp
+index 3340751..1441723 100644
+--- a/src/driver.cpp
++++ b/src/driver.cpp
+@@ -177,6 +177,14 @@ bool DriverFactoryBase::SelectDriverImpl(const std::string &name, Driver::Type t
+ 			parms.push_back(param);
+ 		}
+ 
++#ifdef __vita__
++		/* Migrate legacy SDL driver names from existing Vita openttd.cfg files. */
++		if ((type == Driver::Type::Video || type == Driver::Type::Sound) &&
++				(StrEqualsIgnoreCase(dname, "sdl") || StrEqualsIgnoreCase(dname, "sdl-opengl"))) {
++			dname = "vita";
++		}
++#endif
++
+ 		/* Find this driver */
+ 		for (auto &it : GetDrivers()) {
+ 			DriverFactoryBase *d = it.second;
 diff --git a/src/fileio.cpp b/src/fileio.cpp
 index 5a0ce47..d871a33 100644
 --- a/src/fileio.cpp
@@ -6640,7 +6688,7 @@ index eac85c7..3d910b1 100644
 +#endif
  }
 diff --git a/src/os/unix/unix.cpp b/src/os/unix/unix.cpp
-index aced77d..a5c2f6e 100644
+index aced77d..0efd0ec 100644
 --- a/src/os/unix/unix.cpp
 +++ b/src/os/unix/unix.cpp
 @@ -13,6 +13,10 @@
@@ -6654,7 +6702,20 @@ index aced77d..a5c2f6e 100644
  
  #include <dirent.h>
  #include <unistd.h>
-@@ -35,6 +39,9 @@
+@@ -24,6 +28,12 @@
+ #ifdef WITH_SDL2
+ #include <SDL.h>
+ #endif
++#ifdef __vita__
++#include <psp2/ctrl.h>
++#include <psp2/display.h>
++#include <psp2/kernel/processmgr.h>
++#include <psp2/kernel/sysmem.h>
++#endif
+ 
+ #ifdef WITH_ICONV
+ #include <iconv.h>
+@@ -35,6 +45,9 @@
  
  #ifdef __APPLE__
  #	include <sys/mount.h>
@@ -6664,7 +6725,7 @@ index aced77d..a5c2f6e 100644
  #elif (defined(_POSIX_VERSION) && _POSIX_VERSION >= 200112L) || defined(__GLIBC__)
  #	define HAS_STATVFS
  #endif
-@@ -59,11 +66,31 @@
+@@ -59,11 +72,31 @@
  
  bool FiosIsRoot(const std::string &path)
  {
@@ -6697,7 +6758,7 @@ index aced77d..a5c2f6e 100644
  	return;
  }
  
-@@ -73,6 +100,14 @@ std::optional<uint64_t> FiosGetDiskFreeSpace(const std::string &path)
+@@ -73,6 +106,14 @@ std::optional<uint64_t> FiosGetDiskFreeSpace(const std::string &path)
  	struct statfs s;
  
  	if (statfs(path.c_str(), &s) == 0) return static_cast<uint64_t>(s.f_bsize) * s.f_bavail;
@@ -6712,24 +6773,67 @@ index aced77d..a5c2f6e 100644
  #elif defined(HAS_STATVFS)
  	struct statvfs s;
  
-@@ -192,6 +227,16 @@ void ShowInfoI(std::string_view str)
+@@ -190,8 +231,59 @@ void ShowInfoI(std::string_view str)
+ }
+ 
  #if !defined(__APPLE__)
++#ifdef __vita__
++static void VitaShowDirectPanicScreen(std::string_view msg)
++{
++	/* Minimal 8x8 bitmap glyph table for ASCII 32..126 would be ~760 bytes; keep it compact
++	 * and reliable so early boot fatal errors are always visible on OLED without SDL2. */
++	static constexpr int FB_W = 960;
++	static constexpr int FB_H = 544;
++	static constexpr size_t FB_BYTES = ((FB_W * FB_H * 4) + 262143) & ~size_t(262143);
++
++	SceUID uid = sceKernelAllocMemBlock("ottd_panic_fb", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, static_cast<int>(FB_BYTES), nullptr);
++	if (uid < 0) return;
++
++	void *base = nullptr;
++	if (sceKernelGetMemBlockBase(uid, &base) >= 0 && base != nullptr) {
++		auto *fb = static_cast<uint32_t *>(base);
++		/* Fill solid navy background with a red error banner bar at the top. */
++		for (int y = 0; y < FB_H; ++y) {
++			uint32_t col = (y < 48) ? 0xFF2020A0u : 0xFF502010u;
++			for (int x = 0; x < FB_W; ++x) fb[y * FB_W + x] = col;
++		}
++
++		SceDisplayFrameBuf dfb{};
++		dfb.size = sizeof(dfb);
++		dfb.base = base;
++		dfb.pitch = FB_W;
++		dfb.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
++		dfb.width = FB_W;
++		dfb.height = FB_H;
++		sceDisplaySetFrameBuf(&dfb, SCE_DISPLAY_SETBUF_NEXTFRAME);
++		sceDisplayWaitVblankStart();
++
++		fmt::print(stderr, "[VITA PANIC SCREEN] {}\nPress X to exit.\n", msg);
++		fflush(stderr);
++
++		SceCtrlData pad{};
++		for (int frames = 0; frames < 60 * 10; ++frames) {
++			sceCtrlPeekBufferPositive(0, &pad, 1);
++			if (pad.buttons & SCE_CTRL_CROSS) break;
++			sceDisplayWaitVblankStart();
++		}
++	}
++	sceKernelFreeMemBlock(uid);
++}
++#endif
++
  void ShowOSErrorBox(std::string_view buf, bool)
  {
 +#ifdef __vita__
 +	fmt::print(stderr, "[VITA FATAL ERROR] {}\n", buf);
 +	fflush(stderr);
-+#ifdef WITH_SDL2
-+	if (SDL_WasInit(SDL_INIT_VIDEO) == 0) SDL_InitSubSystem(SDL_INIT_VIDEO);
-+	std::string msg{buf};
-+	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OpenTTD Error", msg.c_str(), nullptr);
-+#endif
++	VitaShowDirectPanicScreen(buf);
 +	return;
 +#endif
  	/* All unix systems, except OSX. Only use escape codes on a TTY. */
  	if (isatty(fileno(stderr))) {
  		fmt::print(stderr, "\033[1;31mError: {}\033[0;39m\n", buf);
-@@ -226,6 +271,11 @@ void OSOpenBrowser(const std::string &url)
+@@ -226,6 +318,11 @@ void OSOpenBrowser(const std::string &url)
  	/* Implementation in pre.js */
  	EM_ASM({ if (window["openttd_open_url"]) window.openttd_open_url($0, $1) }, url.data(), url.size());
  }
@@ -6741,7 +6845,7 @@ index aced77d..a5c2f6e 100644
  #elif !defined( __APPLE__)
  void OSOpenBrowser(const std::string &url)
  {
-@@ -251,3 +301,23 @@ void SetCurrentThreadName([[maybe_unused]] const std::string &thread_name)
+@@ -251,3 +348,23 @@ void SetCurrentThreadName([[maybe_unused]] const std::string &thread_name)
  	MacOSSetThreadName(thread_name);
  #endif /* defined(__APPLE__) */
  }
@@ -6766,10 +6870,10 @@ index aced77d..a5c2f6e 100644
 +}
 +#endif /* __vita__ */
 diff --git a/src/os/unix/unix_main.cpp b/src/os/unix/unix_main.cpp
-index 93b57fa..ad29c23 100644
+index 93b57fa..92c8d51 100644
 --- a/src/os/unix/unix_main.cpp
 +++ b/src/os/unix/unix_main.cpp
-@@ -11,27 +11,111 @@
+@@ -11,27 +11,119 @@
  #include "../../openttd.h"
  #include "../../crashlog.h"
  #include "../../core/random_func.hpp"
@@ -6782,6 +6886,7 @@ index 93b57fa..ad29c23 100644
 +#ifdef __vita__
 +#include <psp2/io/stat.h>
 +#include <psp2/kernel/processmgr.h>
++#include <psp2/kernel/sysmem.h>
 +#include <psp2/net/net.h>
 +#include <psp2/net/netctl.h>
 +#include <psp2/power.h>
@@ -6789,10 +6894,10 @@ index 93b57fa..ad29c23 100644
 +#include <cstdio>
 +#include <vector>
 +
-+/* Reserve 160 MiB newlib heap (leaving ample LPDDR2 headroom outside the heap for SDL2's sceGxm
-+ * parameter buffer/rings, SceNet, and 1 MiB pthreads), 4 MiB main-thread stack, and 1 MiB default
-+ * pthread stack (VitaSDK defaults pthreads to 32 KiB). */
-+__attribute__((used)) unsigned int _newlib_heap_size_user = 160 * 1024 * 1024;
++/* Reserve 184 MiB newlib heap (reclaiming ~24 MiB previously consumed by SDL2's 16 MiB GXM
++ * parameter buffer, 2.7 MiB rings, and 1 MiB audio pthread), 4 MiB main-thread stack, and
++ * 1 MiB default pthread stack (VitaSDK defaults pthreads to 32 KiB). */
++__attribute__((used)) unsigned int _newlib_heap_size_user = 184 * 1024 * 1024;
 +__attribute__((used)) unsigned int sceUserMainThreadStackSize = 4 * 1024 * 1024;
 +__attribute__((used)) unsigned int _pthread_stack_default_user = 1024 * 1024;
 +#endif
@@ -6820,7 +6925,14 @@ index 93b57fa..ad29c23 100644
 +	if (freopen("ux0:data/OpenTTD/vita_boot.log", "a", stderr) != nullptr) {
 +		setvbuf(stderr, nullptr, _IOLBF, 4096);
 +	}
-+	fmt::print(stderr, "[VITA +{}ms] OpenTTD boot started (heap={} MiB)\n", static_cast<unsigned long long>(sceKernelGetProcessTimeWide() / 1000), _newlib_heap_size_user / (1024 * 1024));
++	SceKernelFreeMemorySizeInfo boot_mem{};
++	boot_mem.size = sizeof(boot_mem);
++	sceKernelGetFreeMemorySize(&boot_mem);
++	fmt::print(stderr, "[VITA +{}ms] OpenTTD boot started (heap={} MiB, free MAIN={} MiB, CDRAM={} MiB)\n",
++		static_cast<unsigned long long>(sceKernelGetProcessTimeWide() / 1000),
++		_newlib_heap_size_user / (1024 * 1024),
++		boot_mem.size_user / (1024 * 1024),
++		boot_mem.size_cdram / (1024 * 1024));
 +	fflush(stderr);
 +
 +	/* Initialize networking modules so online content (BaNaNaS) and multiplayer sockets work. */
@@ -8722,6 +8834,23 @@ index 2d18d96..2ec11cc 100644
  			} else {
  				png_set_filler(png_ptr, 0, PNG_FILLER_BEFORE);
  			}
+diff --git a/src/sound/CMakeLists.txt b/src/sound/CMakeLists.txt
+index 0abd7c0..d5f0eb2 100644
+--- a/src/sound/CMakeLists.txt
++++ b/src/sound/CMakeLists.txt
+@@ -17,6 +17,12 @@ if(NOT OPTION_DEDICATED)
+         CONDITION APPLE
+     )
+ 
++    add_files(
++        vita_s.cpp
++        vita_s.h
++        CONDITION VITA
++    )
++
+     add_files(
+         win32_s.cpp
+         win32_s.h
 diff --git a/src/sound/sdl2_s.cpp b/src/sound/sdl2_s.cpp
 index 7f2ed4d..09b42e4 100644
 --- a/src/sound/sdl2_s.cpp
@@ -8799,6 +8928,182 @@ index 7f2ed4d..09b42e4 100644
  	SDL_QuitSubSystem(SDL_INIT_AUDIO);
  	if (SDL_WasInit(SDL_INIT_EVERYTHING) == 0) {
  		SDL_Quit(); // If there's nothing left, quit SDL
+diff --git a/src/sound/vita_s.cpp b/src/sound/vita_s.cpp
+new file mode 100644
+index 0000000..7415a04
+--- /dev/null
++++ b/src/sound/vita_s.cpp
+@@ -0,0 +1,134 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file vita_s.cpp Bare-metal PS Vita SceAudioOut sound driver. */
++
++#include "../stdafx.h"
++
++#ifdef __vita__
++
++#include "../mixer.h"
++#include "../core/format.hpp"
++#include "vita_s.h"
++
++#include <psp2/audioout.h>
++#include <psp2/kernel/threadmgr.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstring>
++
++#include "../safeguards.h"
++
++static FSoundDriver_Vita iFSoundDriver_Vita;
++
++namespace {
++
++constexpr int VITA_AUDIO_DEFAULT_FREQ = 48000;
++constexpr int VITA_AUDIO_DEFAULT_SAMPLES = 512;
++constexpr int VITA_AUDIO_MAX_SAMPLES = 4096;
++
++int _vita_audio_port = -1;
++SceUID _vita_audio_thread = -1;
++int _vita_audio_samples = VITA_AUDIO_DEFAULT_SAMPLES;
++std::atomic<bool> _vita_audio_running{false};
++
++alignas(64) int16_t _vita_audio_buf[2][VITA_AUDIO_MAX_SAMPLES * 2];
++
++int VitaAudioThread(SceSize /*args*/, void * /*argp*/)
++{
++	const int samples = _vita_audio_samples;
++	const size_t sample_words = static_cast<size_t>(samples) * 2;
++	int idx = 0;
++
++	while (_vita_audio_running.load(std::memory_order_acquire)) {
++		int16_t *buf = _vita_audio_buf[idx];
++		std::fill_n(buf, sample_words, int16_t{0});
++		MxMixSamples(buf, samples);
++		sceAudioOutOutput(_vita_audio_port, buf);
++		idx ^= 1;
++	}
++
++	return sceKernelExitDeleteThread(0);
++}
++
++} // namespace
++
++std::optional<std::string_view> SoundDriver_Vita::Start(const StringList &parm)
++{
++	/* SCE_AUDIO_OUT_PORT_TYPE_MAIN requires 48000 Hz stereo and sample counts in multiples of 64. */
++	int freq = GetDriverParamInt(parm, "hz", VITA_AUDIO_DEFAULT_FREQ);
++	if (freq != 48000) {
++		freq = VITA_AUDIO_DEFAULT_FREQ;
++	}
++
++	int samples = GetDriverParamInt(parm, "samples", VITA_AUDIO_DEFAULT_SAMPLES);
++	samples = std::clamp(samples, SCE_AUDIO_MIN_LEN, VITA_AUDIO_MAX_SAMPLES);
++	samples = (samples + (SCE_AUDIO_MIN_LEN - 1)) & ~(SCE_AUDIO_MIN_LEN - 1);
++
++	int port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, samples, freq, SCE_AUDIO_OUT_MODE_STEREO);
++	if (port < 0) {
++		fmt::print(stderr, "[VITA] sceAudioOutOpenPort failed: 0x{:08x}\n", static_cast<unsigned int>(port));
++		fflush(stderr);
++		return "sceAudioOutOpenPort failed";
++	}
++
++	int vol[2] = { SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB };
++	sceAudioOutSetVolume(port, static_cast<SceAudioOutChannelFlag>(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH), vol);
++
++	_vita_audio_port = port;
++	_vita_audio_samples = samples;
++	_vita_audio_running.store(true, std::memory_order_release);
++
++	MxInitialize(freq);
++
++	/* Priority 0x40 (64) gives jitter-free real-time audio scheduling with a compact 64 KiB stack. */
++	_vita_audio_thread = sceKernelCreateThread("ottd:audio", VitaAudioThread, 0x40, 64 * 1024, 0, 0, nullptr);
++	if (_vita_audio_thread < 0) {
++		fmt::print(stderr, "[VITA] sceKernelCreateThread(ottd:audio) failed: 0x{:08x}\n", static_cast<unsigned int>(_vita_audio_thread));
++		fflush(stderr);
++		_vita_audio_running.store(false, std::memory_order_release);
++		sceAudioOutReleasePort(_vita_audio_port);
++		_vita_audio_port = -1;
++		return "Failed to create Vita audio kernel thread";
++	}
++
++	int start_res = sceKernelStartThread(_vita_audio_thread, 0, nullptr);
++	if (start_res < 0) {
++		fmt::print(stderr, "[VITA] sceKernelStartThread(ottd:audio) failed: 0x{:08x}\n", static_cast<unsigned int>(start_res));
++		fflush(stderr);
++		_vita_audio_running.store(false, std::memory_order_release);
++		sceKernelDeleteThread(_vita_audio_thread);
++		_vita_audio_thread = -1;
++		sceAudioOutReleasePort(_vita_audio_port);
++		_vita_audio_port = -1;
++		return "Failed to start Vita audio kernel thread";
++	}
++
++	fmt::print(stderr, "[VITA] Native SceAudioOut ready: port={} freq={} samples={}\n", port, freq, samples);
++	fflush(stderr);
++	return std::nullopt;
++}
++
++void SoundDriver_Vita::Stop()
++{
++	if (_vita_audio_thread >= 0) {
++		_vita_audio_running.store(false, std::memory_order_release);
++		sceKernelWaitThreadEnd(_vita_audio_thread, nullptr, nullptr);
++		_vita_audio_thread = -1;
++	}
++
++	if (_vita_audio_port >= 0) {
++		/* Drain any buffered audio before releasing the port. */
++		sceAudioOutOutput(_vita_audio_port, nullptr);
++		sceAudioOutReleasePort(_vita_audio_port);
++		_vita_audio_port = -1;
++	}
++}
++
++#endif /* __vita__ */
+diff --git a/src/sound/vita_s.h b/src/sound/vita_s.h
+new file mode 100644
+index 0000000..ad0b468
+--- /dev/null
++++ b/src/sound/vita_s.h
+@@ -0,0 +1,30 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file vita_s.h Base for PS Vita SceAudioOut sound handling. */
++
++#ifndef SOUND_VITA_H
++#define SOUND_VITA_H
++
++#include "sound_driver.hpp"
++
++/** Implementation of the bare-metal PS Vita SceAudioOut sound driver. */
++class SoundDriver_Vita : public SoundDriver {
++public:
++	std::optional<std::string_view> Start(const StringList &param) override;
++	void Stop() override;
++	std::string_view GetName() const override { return "vita"; }
++};
++
++/** Factory for the PS Vita sound driver. */
++class FSoundDriver_Vita : public DriverFactoryBase {
++public:
++	FSoundDriver_Vita() : DriverFactoryBase(Driver::Type::Sound, 10, "vita", "PS Vita SceAudioOut Sound Driver") {}
++	std::unique_ptr<Driver> CreateInstance() const override { return std::make_unique<SoundDriver_Vita>(); }
++};
++
++#endif /* SOUND_VITA_H */
 diff --git a/src/spritecache.cpp b/src/spritecache.cpp
 index d4d0aa6..2a164d0 100644
 --- a/src/spritecache.cpp
@@ -8978,6 +9283,52 @@ index 0fd8990..9cedc5f 100644
  	std::error_code error_code;
  	for (const auto &dir_entry : std::filesystem::directory_iterator(OTTD2FS(path), error_code)) {
  		if (!dir_entry.is_regular_file()) continue;
+diff --git a/src/table/settings/misc_settings.ini b/src/table/settings/misc_settings.ini
+index 4519c07..3b5e438 100644
+--- a/src/table/settings/misc_settings.ini
++++ b/src/table/settings/misc_settings.ini
+@@ -20,6 +20,9 @@ extern bool _allow_hidpi_window;
+ #ifndef WITH_COCOA
+ #define WITHOUT_COCOA
+ #endif
++#ifndef __vita__
++#define WITHOUT_VITA
++#endif
+ 
+ static const SettingVariant _misc_settings_table[] = {
+ [post-amble]
+@@ -93,12 +96,31 @@ def      = true
+ cat      = SC_BASIC
+ 
+ [SDTG_BOOL]
++ifdef    = __vita__
++name     = ""video_vsync""
++var      = _video_vsync
++def      = true
++cat      = SC_BASIC
++
++[SDTG_BOOL]
++ifdef    = WITHOUT_VITA
+ name     = ""video_vsync""
+ var      = _video_vsync
+ def      = false
+ cat      = SC_BASIC
+ 
+ [SDTG_OMANY]
++ifdef    = __vita__
++name     = ""support8bpp""
++type     = VarFileType::U8
++var      = _support8bpp
++def      = 2
++max      = 2
++full     = _support8bppmodes
++cat      = SC_BASIC
++
++[SDTG_OMANY]
++ifdef    = WITHOUT_VITA
+ name     = ""support8bpp""
+ type     = VarFileType::U8
+ var      = _support8bpp
 diff --git a/src/tests/CMakeLists.txt b/src/tests/CMakeLists.txt
 index 32715c4..eb5c559 100644
 --- a/src/tests/CMakeLists.txt
@@ -9517,6 +9868,26 @@ index 2fde868..cf2ce9f 100644
  		case OptionMenuEntries::AISettings: ShowAIConfigWindow(); return CallBackFunction::None;
  		case OptionMenuEntries::GameScriptSettings: ShowGSConfigWindow(); return CallBackFunction::None;
  		case OptionMenuEntries::NewGRFSettings: ShowNewGRFSettings(!_networking && _settings_client.gui.UserIsAllowedToChangeNewGRFs(), true, true, _grfconfig); return CallBackFunction::None;
+diff --git a/src/video/CMakeLists.txt b/src/video/CMakeLists.txt
+index ae0da24..b54bc31 100644
+--- a/src/video/CMakeLists.txt
++++ b/src/video/CMakeLists.txt
+@@ -32,6 +32,15 @@ if(NOT OPTION_DEDICATED)
+         CONDITION SDL2_FOUND AND OPENGL_FOUND
+     )
+ 
++    add_files(
++        vita_v.cpp
++        vita_v.h
++        vita_gxm_shaders.h
++        vita_hid.cpp
++        vita_hid.h
++        CONDITION VITA
++    )
++
+     add_files(
+         win32_v.cpp
+         win32_v.h
 diff --git a/src/video/sdl2_default_v.cpp b/src/video/sdl2_default_v.cpp
 index 7dcde41..31e807d 100644
 --- a/src/video/sdl2_default_v.cpp
@@ -10019,6 +10390,2212 @@ index 6d22d63..7c08fec 100644
  };
  
  #endif /* VIDEO_SDL_H */
+diff --git a/src/video/vita_gxm_shaders.h b/src/video/vita_gxm_shaders.h
+new file mode 100644
+index 0000000..9878fb2
+--- /dev/null
++++ b/src/video/vita_gxm_shaders.h
+@@ -0,0 +1,97 @@
++/*
++ * Precompiled PS Vita SceGxm (.gxp) 2D clear & textured-quad shader binaries.
++ * Origin: zlib-licensed VitaSDK / libvita2d 2D GXM shader programs.
++ */
++
++#ifndef VIDEO_VITA_GXM_SHADERS_H
++#define VIDEO_VITA_GXM_SHADERS_H
++
++#include <cstdint>
++
++alignas(16) static constexpr uint8_t vita_gxm_clear_v_gxp[252] = {
++	0x47, 0x58, 0x50, 0x00, 0x01, 0x05, 0x50, 0x03, 0xfa, 0x00, 0x00, 0x00, 0xdc, 0x25, 0x34, 0x74,
++	0x53, 0x4a, 0x7a, 0x5b, 0x04, 0x00, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xb8, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00,
++	0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00,
++	0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x74, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0xc0, 0x3d, 0x03, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x6c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x54, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x4c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x04,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x44, 0xfa, 0x01, 0x00, 0x04, 0x90, 0x85, 0x11, 0xa5, 0x08,
++	0x01, 0x80, 0x56, 0x90, 0x81, 0x11, 0x83, 0x08, 0x00, 0x00, 0x20, 0xa0, 0x00, 0x50, 0x27, 0xfb,
++	0x10, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x61, 0x50, 0x6f, 0x73, 0x69, 0x74, 0x69, 0x6f, 0x6e, 0x00, 0x00, 0x00,
++};
++
++alignas(16) static constexpr uint8_t vita_gxm_clear_f_gxp[232] = {
++	0x47, 0x58, 0x50, 0x00, 0x01, 0x05, 0x50, 0x03, 0xe8, 0x00, 0x00, 0x00, 0xa2, 0x55, 0x22, 0x3e,
++	0xc6, 0x7e, 0x77, 0xf1, 0x01, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xa4, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00,
++	0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00,
++	0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00, 0xc0, 0x3d, 0x03, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
++	0x01, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x44, 0xfa, 0x02, 0x80, 0x19, 0xf0,
++	0x7e, 0x0d, 0x80, 0x40, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x10, 0x00, 0x00, 0x00,
++	0x01, 0xe4, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x75, 0x43, 0x6c, 0x65,
++	0x61, 0x72, 0x43, 0x6f, 0x6c, 0x6f, 0x72, 0x00,
++};
++
++alignas(16) static constexpr uint8_t vita_gxm_texture_v_gxp[400] = {
++	0x47, 0x58, 0x50, 0x00, 0x01, 0x05, 0x50, 0x03, 0x8f, 0x01, 0x00, 0x00, 0x60, 0x1e, 0x69, 0x97,
++	0x82, 0x7e, 0x0c, 0xac, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00,
++	0x0c, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0a, 0x00, 0x00, 0x00,
++	0x98, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x74, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0xc0, 0x3d, 0x03, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb4, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0xa4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x9c, 0x00, 0x00, 0x00,
++	0x01, 0x00, 0x00, 0x00, 0x94, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x0f, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x0a,
++	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x43, 0x00, 0x61,
++	0x86, 0x81, 0xa2, 0x00, 0x07, 0x53, 0x40, 0x61, 0x86, 0x81, 0xa2, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x40, 0x01, 0x04, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x44, 0xfa,
++	0x01, 0x0e, 0x01, 0x01, 0x02, 0x00, 0x10, 0xfa, 0x80, 0x00, 0x08, 0x83, 0x21, 0x25, 0x80, 0x38,
++	0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x14, 0xfa, 0x00, 0x00, 0xf0, 0x83, 0x20, 0x0d, 0x80, 0x38,
++	0x0a, 0x84, 0xb9, 0xff, 0xbc, 0x0d, 0xc0, 0x40, 0x02, 0x11, 0x45, 0xcf, 0x80, 0x8f, 0xb1, 0x18,
++	0x00, 0x11, 0x01, 0xc0, 0x81, 0x81, 0xb1, 0x18, 0x01, 0xd1, 0x42, 0xc0, 0x81, 0x81, 0xb1, 0x18,
++	0x00, 0x00, 0x20, 0xa0, 0x00, 0x50, 0x27, 0xfb, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
++	0x40, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x3a, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
++	0x34, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
++	0x2b, 0x00, 0x00, 0x00, 0x01, 0xe4, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x61, 0x50, 0x6f, 0x73, 0x69, 0x74, 0x69, 0x6f, 0x6e, 0x00, 0x61, 0x54, 0x65, 0x78, 0x63, 0x6f,
++	0x6f, 0x72, 0x64, 0x00, 0x61, 0x43, 0x6f, 0x6c, 0x6f, 0x72, 0x00, 0x77, 0x76, 0x70, 0x00, 0x00,
++};
++
++alignas(16) static constexpr uint8_t vita_gxm_texture_f_gxp[288] = {
++	0x47, 0x58, 0x50, 0x00, 0x01, 0x05, 0x50, 0x03, 0x20, 0x01, 0x00, 0x00, 0xeb, 0x4f, 0xb5, 0xba,
++	0x60, 0xb2, 0xd0, 0x8d, 0x05, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xc4, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00,
++	0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x05, 0x00, 0x00, 0x00,
++	0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x74, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0xc0, 0x3d, 0x03, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x58, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x00, 0x01, 0x00, 0x04, 0x00, 0x00, 0x00,
++	0x00, 0xa9, 0xd0, 0x0e, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x44, 0xfa, 0x00, 0x00, 0x00, 0x00,
++	0x40, 0x09, 0x00, 0xf8, 0x02, 0x80, 0x99, 0xaf, 0xbc, 0x0d, 0xc0, 0x40, 0x06, 0x82, 0xb9, 0xaf,
++	0xbc, 0x0d, 0x80, 0x40, 0x7c, 0x0f, 0x04, 0x00, 0x86, 0x47, 0xa4, 0x10, 0x30, 0x00, 0x00, 0x00,
++	0x02, 0x04, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x74, 0x65, 0x78, 0x00,
++};
++
++#endif /* VIDEO_VITA_GXM_SHADERS_H */
+diff --git a/src/video/vita_hid.cpp b/src/video/vita_hid.cpp
+new file mode 100644
+index 0000000..5786db4
+--- /dev/null
++++ b/src/video/vita_hid.cpp
+@@ -0,0 +1,273 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file vita_hid.cpp Bare-metal PS Vita SceHid keyboard & mouse poller. */
++
++#include "../stdafx.h"
++
++#ifdef __vita__
++
++#include "vita_hid.h"
++#include "../gfx_func.h"
++#include "../window_func.h"
++#include "../core/math_func.hpp"
++
++#include <psp2/hid.h>
++
++#include <algorithm>
++#include <cstring>
++
++#include "../safeguards.h"
++
++namespace {
++
++/** Map USB HID usage ID to OpenTTD WindowKeyCodes + optional ASCII character. */
++void MapHidKey(uint8_t usage, bool shift, uint16_t &wkc, char32_t &unicode)
++{
++	wkc = WKC_NONE;
++	unicode = 0;
++
++	if (usage >= 0x04 && usage <= 0x1D) {
++		/* A-Z */
++		char base = static_cast<char>('a' + (usage - 0x04));
++		wkc = static_cast<uint16_t>('A' + (usage - 0x04));
++		unicode = static_cast<char32_t>(shift ? ('A' + (usage - 0x04)) : base);
++		return;
++	}
++
++	if (usage >= 0x1E && usage <= 0x27) {
++		/* 1-9, 0 */
++		static constexpr char UNSHIFTED[10] = { '1', '2', '3', '4', '5', '6', '7', '8', '9', '0' };
++		static constexpr char SHIFTED[10]   = { '!', '@', '#', '$', '%', '^', '&', '*', '(', ')' };
++		int idx = usage - 0x1E;
++		wkc = static_cast<uint16_t>(UNSHIFTED[idx]);
++		unicode = static_cast<char32_t>(shift ? SHIFTED[idx] : UNSHIFTED[idx]);
++		return;
++	}
++
++	if (usage >= 0x3A && usage <= 0x45) {
++		/* F1-F12 */
++		wkc = static_cast<uint16_t>(WKC_F1 + (usage - 0x3A));
++		return;
++	}
++
++	switch (usage) {
++		case 0x28: wkc = WKC_RETURN; break;
++		case 0x29: wkc = WKC_ESC; break;
++		case 0x2A: wkc = WKC_BACKSPACE; break;
++		case 0x2B: wkc = WKC_TAB; break;
++		case 0x2C: wkc = WKC_SPACE; unicode = ' '; break;
++		case 0x2D: wkc = WKC_MINUS; unicode = shift ? '_' : '-'; break;
++		case 0x2E: wkc = WKC_EQUALS; unicode = shift ? '+' : '='; break;
++		case 0x2F: wkc = WKC_L_BRACKET; unicode = shift ? '{' : '['; break;
++		case 0x30: wkc = WKC_R_BRACKET; unicode = shift ? '}' : ']'; break;
++		case 0x31: wkc = WKC_BACKSLASH; unicode = shift ? '|' : '\\'; break;
++		case 0x33: wkc = WKC_SEMICOLON; unicode = shift ? ':' : ';'; break;
++		case 0x34: wkc = WKC_SINGLEQUOTE; unicode = shift ? '"' : '\''; break;
++		case 0x35: wkc = WKC_BACKQUOTE; unicode = shift ? '~' : '`'; break;
++		case 0x36: wkc = WKC_COMMA; unicode = shift ? '<' : ','; break;
++		case 0x37: wkc = WKC_PERIOD; unicode = shift ? '>' : '.'; break;
++		case 0x38: wkc = WKC_SLASH; unicode = shift ? '?' : '/'; break;
++		case 0x48: wkc = WKC_PAUSE; break;
++		case 0x49: wkc = WKC_INSERT; break;
++		case 0x4A: wkc = WKC_HOME; break;
++		case 0x4B: wkc = WKC_PAGEUP; break;
++		case 0x4C: wkc = WKC_DELETE; break;
++		case 0x4D: wkc = WKC_END; break;
++		case 0x4E: wkc = WKC_PAGEDOWN; break;
++		case 0x4F: wkc = WKC_RIGHT; break;
++		case 0x50: wkc = WKC_LEFT; break;
++		case 0x51: wkc = WKC_DOWN; break;
++		case 0x52: wkc = WKC_UP; break;
++		case 0x54: wkc = WKC_NUM_DIV; unicode = '/'; break;
++		case 0x55: wkc = WKC_NUM_MUL; unicode = '*'; break;
++		case 0x56: wkc = WKC_NUM_MINUS; unicode = '-'; break;
++		case 0x57: wkc = WKC_NUM_PLUS; unicode = '+'; break;
++		case 0x58: wkc = WKC_NUM_ENTER; break;
++		case 0x63: wkc = WKC_NUM_DECIMAL; unicode = '.'; break;
++		default: break;
++	}
++}
++
++} // namespace
++
++void VitaHid::Initialize()
++{
++	this->kbd_handle = 0;
++	this->mouse_handle = 0;
++	this->enum_cooldown = 0;
++	this->modifiers = 0;
++	std::fill_n(this->prev_keys, 6, uint8_t{0});
++	this->prev_mouse_buttons = 0;
++	this->tab_held = false;
++	this->arrow_left = false;
++	this->arrow_right = false;
++	this->arrow_up = false;
++	this->arrow_down = false;
++
++	int handles[SCE_HID_MAX_DEVICE_COUNT]{};
++	if (sceHidKeyboardEnumerate(handles, SCE_HID_MAX_DEVICE_COUNT) > 0) {
++		this->kbd_handle = handles[0];
++	}
++	if (sceHidMouseEnumerate(handles, SCE_HID_MAX_DEVICE_COUNT) > 0) {
++		this->mouse_handle = handles[0];
++	}
++}
++
++void VitaHid::Poll()
++{
++	/* Re-enumerate periodically if no external HID devices are currently connected. */
++	if (this->kbd_handle == 0 || this->mouse_handle == 0) {
++		if (this->enum_cooldown == 0) {
++			this->enum_cooldown = 120;
++			int handles[SCE_HID_MAX_DEVICE_COUNT]{};
++			if (this->kbd_handle == 0 && sceHidKeyboardEnumerate(handles, SCE_HID_MAX_DEVICE_COUNT) > 0) {
++				this->kbd_handle = handles[0];
++			}
++			if (this->mouse_handle == 0 && sceHidMouseEnumerate(handles, SCE_HID_MAX_DEVICE_COUNT) > 0) {
++				this->mouse_handle = handles[0];
++			}
++		} else {
++			--this->enum_cooldown;
++		}
++	}
++
++	if (this->kbd_handle != 0) this->PollKeyboard();
++	if (this->mouse_handle != 0) this->PollMouse();
++}
++
++void VitaHid::PollKeyboard()
++{
++	SceHidKeyboardReport reports[SCE_HID_MAX_REPORT];
++	SceHidKeyboardReport *report_ptrs[SCE_HID_MAX_REPORT];
++	for (int i = 0; i < SCE_HID_MAX_REPORT; ++i) report_ptrs[i] = &reports[i];
++
++	int num = sceHidKeyboardPeek(static_cast<SceUInt32>(this->kbd_handle), report_ptrs, SCE_HID_MAX_REPORT);
++	if (num < 0) {
++		this->kbd_handle = 0;
++		this->modifiers = 0;
++		this->tab_held = this->arrow_left = this->arrow_right = this->arrow_up = this->arrow_down = false;
++		std::fill_n(this->prev_keys, 6, uint8_t{0});
++		return;
++	}
++	if (num == 0) return;
++
++	const SceHidKeyboardReport &rep = reports[num - 1];
++	this->modifiers = rep.modifiers[0];
++
++	bool tab = false, left = false, right = false, up = false, down = false;
++	uint16_t mod_flags = 0;
++	if (this->IsShiftHeld()) mod_flags |= WKC_SHIFT;
++	if (this->IsCtrlHeld())  mod_flags |= WKC_CTRL;
++	if (this->IsAltHeld())   mod_flags |= WKC_ALT;
++	if ((this->modifiers & 0x88) != 0) mod_flags |= WKC_META;
++
++	for (int i = 0; i < 6; ++i) {
++		uint8_t key = rep.keycodes[i];
++		if (key == 0 || key == 1) continue;
++
++		if (key == 0x2B) tab = true;
++		if (key == 0x50) left = true;
++		if (key == 0x4F) right = true;
++		if (key == 0x52) up = true;
++		if (key == 0x51) down = true;
++
++		bool was_down = false;
++		for (int j = 0; j < 6; ++j) {
++			if (this->prev_keys[j] == key) {
++				was_down = true;
++				break;
++			}
++		}
++		if (!was_down) {
++			uint16_t wkc = WKC_NONE;
++			char32_t uni = 0;
++			MapHidKey(key, this->IsShiftHeld(), wkc, uni);
++			if (wkc != WKC_NONE || uni != 0) {
++				HandleKeypress(wkc | mod_flags, uni);
++			}
++		}
++	}
++
++	this->tab_held = tab;
++	this->arrow_left = left;
++	this->arrow_right = right;
++	this->arrow_up = up;
++	this->arrow_down = down;
++	std::copy_n(rep.keycodes, 6, this->prev_keys);
++}
++
++void VitaHid::PollMouse()
++{
++	SceHidMouseReport reports[SCE_HID_MAX_REPORT];
++	SceHidMouseReport *report_ptrs[SCE_HID_MAX_REPORT];
++	for (int i = 0; i < SCE_HID_MAX_REPORT; ++i) report_ptrs[i] = &reports[i];
++
++	int num = sceHidMouseRead(static_cast<SceUInt32>(this->mouse_handle), report_ptrs, SCE_HID_MAX_REPORT);
++	if (num < 0) {
++		this->mouse_handle = 0;
++		this->prev_mouse_buttons = 0;
++		return;
++	}
++	if (num == 0) return;
++
++	int dx = 0;
++	int dy = 0;
++	int wheel = 0;
++	uint8_t buttons = this->prev_mouse_buttons;
++
++	for (int i = 0; i < num; ++i) {
++		dx += reports[i].rel_x;
++		dy += reports[i].rel_y;
++		wheel += reports[i].wheel;
++		buttons = reports[i].buttons;
++	}
++
++	bool changed = false;
++	if (dx != 0 || dy != 0) {
++		_cursor.in_window = true;
++		_cursor.delta.x += dx;
++		_cursor.delta.y += dy;
++		_cursor.pos.x = Clamp(_cursor.pos.x + dx, 0, std::max(0, _screen.width - 1));
++		_cursor.pos.y = Clamp(_cursor.pos.y + dy, 0, std::max(0, _screen.height - 1));
++		_cursor.dirty = true;
++		changed = true;
++	}
++
++	if (wheel != 0) {
++		_cursor.wheel += (wheel > 0) ? -1 : 1;
++		changed = true;
++	}
++
++	const uint8_t pressed = buttons & ~this->prev_mouse_buttons;
++	const uint8_t released = this->prev_mouse_buttons & ~buttons;
++	if (pressed & 0x01) {
++		_left_button_down = true;
++		_left_button_clicked = true;
++		changed = true;
++	}
++	if (released & 0x01) {
++		_left_button_down = false;
++		changed = true;
++	}
++	if (pressed & 0x02) {
++		_right_button_down = true;
++		_right_button_clicked = true;
++		changed = true;
++	}
++	if (released & 0x02) {
++		_right_button_down = false;
++		changed = true;
++	}
++	this->prev_mouse_buttons = buttons;
++
++	if (changed) {
++		HandleMouseEvents();
++	}
++}
++
++#endif /* __vita__ */
+diff --git a/src/video/vita_hid.h b/src/video/vita_hid.h
+new file mode 100644
+index 0000000..cb995ab
+--- /dev/null
++++ b/src/video/vita_hid.h
+@@ -0,0 +1,53 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file vita_hid.h Bare-metal PS Vita SceHid keyboard & mouse poller. */
++
++#ifndef VIDEO_VITA_HID_H
++#define VIDEO_VITA_HID_H
++
++#ifdef __vita__
++
++#include <cstdint>
++
++/** Lightweight external Bluetooth/USB HID keyboard & mouse poller for PS Vita / PSTV. */
++class VitaHid {
++public:
++	void Initialize();
++	void Poll();
++
++	bool IsCtrlHeld() const { return (this->modifiers & 0x11) != 0; }
++	bool IsShiftHeld() const { return (this->modifiers & 0x22) != 0; }
++	bool IsAltHeld() const { return (this->modifiers & 0x44) != 0; }
++	bool IsTabHeld() const { return this->tab_held; }
++	bool IsLeftHeld() const { return this->arrow_left; }
++	bool IsRightHeld() const { return this->arrow_right; }
++	bool IsUpHeld() const { return this->arrow_up; }
++	bool IsDownHeld() const { return this->arrow_down; }
++
++private:
++	void PollKeyboard();
++	void PollMouse();
++
++	int kbd_handle = 0;
++	int mouse_handle = 0;
++	uint32_t enum_cooldown = 0;
++
++	uint8_t modifiers = 0;
++	uint8_t prev_keys[6]{};
++	uint8_t prev_mouse_buttons = 0;
++
++	bool tab_held = false;
++	bool arrow_left = false;
++	bool arrow_right = false;
++	bool arrow_up = false;
++	bool arrow_down = false;
++};
++
++#endif /* __vita__ */
++
++#endif /* VIDEO_VITA_HID_H */
+diff --git a/src/video/vita_v.cpp b/src/video/vita_v.cpp
+new file mode 100644
+index 0000000..961f4ac
+--- /dev/null
++++ b/src/video/vita_v.cpp
+@@ -0,0 +1,1524 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file vita_v.cpp Bare-metal PS Vita SceGxm / SceDisplay video driver. */
++
++#include "../stdafx.h"
++
++#ifdef __vita__
++
++#include "vita_v.h"
++#include "vita_gxm_shaders.h"
++
++#include "../openttd.h"
++#include "../error_func.h"
++#include "../gfx_func.h"
++#include "../blitter/factory.hpp"
++#include "../controller.h"
++#include "../core/format.hpp"
++#include "../core/math_func.hpp"
++#include "../core/utf8.hpp"
++#include "../framerate_type.h"
++#include "../progress.h"
++#include "../vita_render_pool.h"
++#include "../window_func.h"
++
++#include <arm_neon.h>
++#include <psp2/common_dialog.h>
++#include <psp2/display.h>
++#include <psp2/gxm.h>
++#include <psp2/ime_dialog.h>
++#include <psp2/kernel/processmgr.h>
++#include <psp2/kernel/sysmem.h>
++#include <psp2/power.h>
++#include <psp2/sysmodule.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <new>
++
++#include "../safeguards.h"
++
++static FVideoDriver_Vita iFVideoDriver_Vita;
++
++namespace {
++
++constexpr uint32_t VITA_GXM_PARAM_BUF_SIZE = 2 * 1024 * 1024; ///< Lean 2 MiB parameter buffer (vs SDL2's 16 MiB).
++constexpr uint32_t VITA_VDM_RING_SIZE = 64 * 1024;
++constexpr uint32_t VITA_VERTEX_RING_SIZE = 128 * 1024;
++constexpr uint32_t VITA_FRAGMENT_RING_SIZE = 64 * 1024;
++constexpr uint32_t VITA_FRAGMENT_USSE_RING_SIZE = 16 * 1024;
++constexpr uint32_t VITA_PATCHER_BUF_SIZE = 64 * 1024;
++constexpr uint32_t VITA_PATCHER_USSE_SIZE = 64 * 1024;
++
++struct VitaClearVertex {
++	float x;
++	float y;
++};
++
++struct VitaTexVertex {
++	float x;
++	float y;
++	float u;
++	float v;
++	uint32_t color;
++};
++
++struct VitaGeomLayout {
++	uint16_t indices[6];
++	uint16_t pad;
++	VitaClearVertex clear_verts[4];
++	VitaTexVertex screen_verts[4];
++	VitaTexVertex cursor_verts[3][4];
++};
++
++struct VitaDisplayCallbackData {
++	void *addr;
++	bool vsync;
++};
++
++bool _vita_gxm_active = false;
++
++inline size_t AlignUp(size_t val, size_t align)
++{
++	return (val + align - 1) & ~(align - 1);
++}
++
++/** Fast ARMv7 NEON burst copy from cached RAM into write-combined CDRAM. */
++void NeonCopyBytes(uint8_t * __restrict dst, const uint8_t * __restrict src, size_t n)
++{
++	size_t i = 0;
++	for (; i + 64 <= n; i += 64) {
++		__builtin_prefetch(src + i + 128, 0, 0);
++		uint8x16_t q0 = vld1q_u8(src + i + 0);
++		uint8x16_t q1 = vld1q_u8(src + i + 16);
++		uint8x16_t q2 = vld1q_u8(src + i + 32);
++		uint8x16_t q3 = vld1q_u8(src + i + 48);
++		vst1q_u8(dst + i + 0, q0);
++		vst1q_u8(dst + i + 16, q1);
++		vst1q_u8(dst + i + 32, q2);
++		vst1q_u8(dst + i + 48, q3);
++	}
++	for (; i + 16 <= n; i += 16) {
++		vst1q_u8(dst + i, vld1q_u8(src + i));
++	}
++	if (i < n) {
++		std::copy_n(src + i, n - i, dst + i);
++	}
++}
++
++void *PatcherHostAlloc(void * /*user_data*/, uint32_t size)
++{
++	return ::operator new(size, std::nothrow);
++}
++
++void PatcherHostFree(void * /*user_data*/, void *mem)
++{
++	::operator delete(mem);
++}
++
++void VitaDisplayCallback(const void *callback_data)
++{
++	const auto *data = static_cast<const VitaDisplayCallbackData *>(callback_data);
++	SceDisplayFrameBuf fb{};
++	fb.size = sizeof(SceDisplayFrameBuf);
++	fb.base = data->addr;
++	fb.pitch = 960;
++	fb.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
++	fb.width = 960;
++	fb.height = 544;
++	sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
++	if (data->vsync) {
++		sceDisplayWaitVblankStart();
++	}
++}
++
++std::string Utf16ToUtf8(const SceWChar16 *src)
++{
++	std::string out;
++	if (src == nullptr) return out;
++	for (size_t i = 0; src[i] != 0; ++i) {
++		uint32_t cp = src[i];
++		if (cp >= 0xD800 && cp <= 0xDBFF && src[i + 1] >= 0xDC00 && src[i + 1] <= 0xDFFF) {
++			cp = 0x10000 + (((cp - 0xD800) << 10) | (src[i + 1] - 0xDC00));
++			++i;
++		}
++		if (cp < 0x80) {
++			out.push_back(static_cast<char>(cp));
++		} else if (cp < 0x800) {
++			out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
++			out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++		} else if (cp < 0x10000) {
++			out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
++			out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
++			out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++		} else {
++			out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
++			out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
++			out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
++			out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
++		}
++	}
++	return out;
++}
++
++} // namespace
++
++/* static */ bool VideoDriver_Vita::IsGxmActive()
++{
++	return _vita_gxm_active;
++}
++
++/* static */ bool VideoDriver_Vita::AllocGpuMem(SceKernelMemBlockType type, size_t size, size_t align, uint32_t gxm_attribs, GpuBlock &out)
++{
++	out = {};
++	const size_t min_align = (type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW) ? (256 * 1024) : 4096;
++	const size_t alloc_size = AlignUp(size, std::max(align, min_align));
++
++	SceUID uid = sceKernelAllocMemBlock("ottd_gpu", type, static_cast<int>(alloc_size), nullptr);
++	if (uid < 0) {
++		fmt::print(stderr, "[VITA] sceKernelAllocMemBlock(type=0x{:x}, size={}) failed: 0x{:08x}\n",
++			static_cast<unsigned int>(type), alloc_size, static_cast<unsigned int>(uid));
++		fflush(stderr);
++		return false;
++	}
++
++	void *base = nullptr;
++	int err = sceKernelGetMemBlockBase(uid, &base);
++	if (err < 0 || base == nullptr) {
++		sceKernelFreeMemBlock(uid);
++		return false;
++	}
++
++	bool mapped = false;
++	if (gxm_attribs != 0) {
++		err = sceGxmMapMemory(base, alloc_size, static_cast<SceGxmMemoryAttribFlags>(gxm_attribs));
++		if (err < 0) {
++			fmt::print(stderr, "[VITA] sceGxmMapMemory(size={}) failed: 0x{:08x}\n", alloc_size, static_cast<unsigned int>(err));
++			fflush(stderr);
++			sceKernelFreeMemBlock(uid);
++			return false;
++		}
++		mapped = true;
++	}
++
++	out.uid = uid;
++	out.addr = base;
++	out.size = alloc_size;
++	out.gxm_mapped = mapped;
++	return true;
++}
++
++/* static */ void VideoDriver_Vita::FreeGpuMem(GpuBlock &blk)
++{
++	if (blk.addr != nullptr && blk.gxm_mapped) {
++		sceGxmUnmapMemory(blk.addr);
++	}
++	if (blk.uid >= 0) {
++		sceKernelFreeMemBlock(blk.uid);
++	}
++	blk = {};
++}
++
++bool VideoDriver_Vita::InitGxm()
++{
++	SceGxmInitializeParams init_params{};
++	init_params.flags = 0;
++	init_params.displayQueueMaxPendingCount = DISPLAY_BUFFERS - 1;
++	init_params.displayQueueCallback = VitaDisplayCallback;
++	init_params.displayQueueCallbackDataSize = sizeof(VitaDisplayCallbackData);
++	init_params.parameterBufferSize = VITA_GXM_PARAM_BUF_SIZE;
++
++	int err = sceGxmInitialize(&init_params);
++	if (err < 0) {
++		fmt::print(stderr, "[VITA] sceGxmInitialize failed: 0x{:08x}\n", static_cast<unsigned int>(err));
++		fflush(stderr);
++		return false;
++	}
++	this->gxm_initialized = true;
++
++	this->gxm_host_mem = ::operator new(SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE, std::nothrow);
++	if (this->gxm_host_mem == nullptr) return false;
++
++	if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, VITA_VDM_RING_SIZE, 4096, SCE_GXM_MEMORY_ATTRIB_READ, this->vdm_ring)) return false;
++	if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, VITA_VERTEX_RING_SIZE, 4096, SCE_GXM_MEMORY_ATTRIB_READ, this->vertex_ring)) return false;
++	if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, VITA_FRAGMENT_RING_SIZE, 4096, SCE_GXM_MEMORY_ATTRIB_READ, this->fragment_ring)) return false;
++	if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, VITA_FRAGMENT_USSE_RING_SIZE, 4096, 0, this->fragment_usse_ring)) return false;
++
++	uint32_t frag_usse_ring_offset = 0;
++	err = sceGxmMapFragmentUsseMemory(this->fragment_usse_ring.addr, this->fragment_usse_ring.size, &frag_usse_ring_offset);
++	if (err < 0) return false;
++
++	SceGxmContextParams ctx_params{};
++	ctx_params.hostMem = this->gxm_host_mem;
++	ctx_params.hostMemSize = SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE;
++	ctx_params.vdmRingBufferMem = this->vdm_ring.addr;
++	ctx_params.vdmRingBufferMemSize = this->vdm_ring.size;
++	ctx_params.vertexRingBufferMem = this->vertex_ring.addr;
++	ctx_params.vertexRingBufferMemSize = this->vertex_ring.size;
++	ctx_params.fragmentRingBufferMem = this->fragment_ring.addr;
++	ctx_params.fragmentRingBufferMemSize = this->fragment_ring.size;
++	ctx_params.fragmentUsseRingBufferMem = this->fragment_usse_ring.addr;
++	ctx_params.fragmentUsseRingBufferMemSize = this->fragment_usse_ring.size;
++	ctx_params.fragmentUsseRingBufferOffset = frag_usse_ring_offset;
++
++	err = sceGxmCreateContext(&ctx_params, &this->gxm_ctx);
++	if (err < 0) {
++		fmt::print(stderr, "[VITA] sceGxmCreateContext failed: 0x{:08x}\n", static_cast<unsigned int>(err));
++		fflush(stderr);
++		return false;
++	}
++
++	SceGxmRenderTargetParams rt_params{};
++	rt_params.flags = 0;
++	rt_params.width = DISPLAY_WIDTH;
++	rt_params.height = DISPLAY_HEIGHT;
++	rt_params.scenesPerFrame = 1;
++	rt_params.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
++	rt_params.multisampleLocations = 0;
++	rt_params.driverMemBlock = -1;
++
++	err = sceGxmCreateRenderTarget(&rt_params, &this->render_target);
++	if (err < 0) {
++		fmt::print(stderr, "[VITA] sceGxmCreateRenderTarget failed: 0x{:08x}\n", static_cast<unsigned int>(err));
++		fflush(stderr);
++		return false;
++	}
++
++	/* 2D quad rendering needs no depth/stencil buffer (saves 2+ MiB of CDRAM). */
++	sceGxmDepthStencilSurfaceInitDisabled(&this->depth_stencil);
++
++	/* Triple-buffered 960x544 A8B8G8R8 display surfaces in CDRAM. */
++	const size_t disp_bytes = static_cast<size_t>(DISPLAY_STRIDE) * DISPLAY_HEIGHT * 4;
++	for (uint32_t i = 0; i < DISPLAY_BUFFERS; ++i) {
++		if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, disp_bytes, 256 * 1024,
++				SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE, this->display_mem[i])) {
++			return false;
++		}
++		std::fill_n(static_cast<uint8_t *>(this->display_mem[i].addr), disp_bytes, uint8_t{0});
++		err = sceGxmColorSurfaceInit(
++			&this->display_surfaces[i],
++			SCE_GXM_COLOR_FORMAT_A8B8G8R8,
++			SCE_GXM_COLOR_SURFACE_LINEAR,
++			SCE_GXM_COLOR_SURFACE_SCALE_NONE,
++			SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
++			DISPLAY_WIDTH,
++			DISPLAY_HEIGHT,
++			DISPLAY_STRIDE,
++			this->display_mem[i].addr);
++		if (err < 0) return false;
++
++		err = sceGxmSyncObjectCreate(&this->display_syncs[i]);
++		if (err < 0) return false;
++	}
++
++	/* Shader patcher + precompiled GXP programs. */
++	if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, VITA_PATCHER_BUF_SIZE, 4096,
++			SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE, this->patcher_buffer)) return false;
++	if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, VITA_PATCHER_USSE_SIZE, 4096, 0, this->patcher_vertex_usse)) return false;
++	if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, VITA_PATCHER_USSE_SIZE, 4096, 0, this->patcher_fragment_usse)) return false;
++
++	uint32_t patcher_v_usse_off = 0;
++	uint32_t patcher_f_usse_off = 0;
++	if (sceGxmMapVertexUsseMemory(this->patcher_vertex_usse.addr, this->patcher_vertex_usse.size, &patcher_v_usse_off) < 0) return false;
++	if (sceGxmMapFragmentUsseMemory(this->patcher_fragment_usse.addr, this->patcher_fragment_usse.size, &patcher_f_usse_off) < 0) return false;
++
++	SceGxmShaderPatcherParams sp_params{};
++	sp_params.userData = nullptr;
++	sp_params.hostAllocCallback = PatcherHostAlloc;
++	sp_params.hostFreeCallback = PatcherHostFree;
++	sp_params.bufferAllocCallback = nullptr;
++	sp_params.bufferFreeCallback = nullptr;
++	sp_params.bufferMem = this->patcher_buffer.addr;
++	sp_params.bufferMemSize = this->patcher_buffer.size;
++	sp_params.vertexUsseAllocCallback = nullptr;
++	sp_params.vertexUsseFreeCallback = nullptr;
++	sp_params.vertexUsseMem = this->patcher_vertex_usse.addr;
++	sp_params.vertexUsseMemSize = this->patcher_vertex_usse.size;
++	sp_params.vertexUsseOffset = patcher_v_usse_off;
++	sp_params.fragmentUsseAllocCallback = nullptr;
++	sp_params.fragmentUsseFreeCallback = nullptr;
++	sp_params.fragmentUsseMem = this->patcher_fragment_usse.addr;
++	sp_params.fragmentUsseMemSize = this->patcher_fragment_usse.size;
++	sp_params.fragmentUsseOffset = patcher_f_usse_off;
++
++	if (sceGxmShaderPatcherCreate(&sp_params, &this->shader_patcher) < 0) return false;
++
++	const auto *clear_v_raw = reinterpret_cast<const SceGxmProgram *>(vita_gxm_clear_v_gxp);
++	const auto *clear_f_raw = reinterpret_cast<const SceGxmProgram *>(vita_gxm_clear_f_gxp);
++	const auto *tex_v_raw = reinterpret_cast<const SceGxmProgram *>(vita_gxm_texture_v_gxp);
++	const auto *tex_f_raw = reinterpret_cast<const SceGxmProgram *>(vita_gxm_texture_f_gxp);
++
++	if (sceGxmShaderPatcherRegisterProgram(this->shader_patcher, clear_v_raw, &this->clear_v_id) < 0) return false;
++	if (sceGxmShaderPatcherRegisterProgram(this->shader_patcher, clear_f_raw, &this->clear_f_id) < 0) return false;
++	if (sceGxmShaderPatcherRegisterProgram(this->shader_patcher, tex_v_raw, &this->tex_v_id) < 0) return false;
++	if (sceGxmShaderPatcherRegisterProgram(this->shader_patcher, tex_f_raw, &this->tex_f_id) < 0) return false;
++
++	/* Clear program */
++	{
++		const SceGxmProgramParameter *pos_param = sceGxmProgramFindParameterByName(clear_v_raw, "aPosition");
++		this->param_clear_color = sceGxmProgramFindParameterByName(clear_f_raw, "uClearColor");
++
++		SceGxmVertexAttribute attr{};
++		attr.streamIndex = 0;
++		attr.offset = 0;
++		attr.format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
++		attr.componentCount = 2;
++		attr.regIndex = sceGxmProgramParameterGetResourceIndex(pos_param);
++
++		SceGxmVertexStream stream{};
++		stream.stride = sizeof(VitaClearVertex);
++		stream.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
++
++		if (sceGxmShaderPatcherCreateVertexProgram(this->shader_patcher, this->clear_v_id, &attr, 1, &stream, 1, &this->clear_v_prog) < 0) return false;
++		if (sceGxmShaderPatcherCreateFragmentProgram(
++				this->shader_patcher, this->clear_f_id,
++				SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
++				SCE_GXM_MULTISAMPLE_NONE, nullptr, clear_v_raw, &this->clear_f_prog) < 0) {
++			return false;
++		}
++	}
++
++	/* Textured quad programs (opaque screen + alpha-blended cursor) */
++	{
++		const SceGxmProgramParameter *pos_param = sceGxmProgramFindParameterByName(tex_v_raw, "aPosition");
++		const SceGxmProgramParameter *uv_param = sceGxmProgramFindParameterByName(tex_v_raw, "aTexcoord");
++		const SceGxmProgramParameter *col_param = sceGxmProgramFindParameterByName(tex_v_raw, "aColor");
++		this->param_tex_wvp = sceGxmProgramFindParameterByName(tex_v_raw, "wvp");
++
++		SceGxmVertexAttribute attrs[3]{};
++		attrs[0].streamIndex = 0;
++		attrs[0].offset = offsetof(VitaTexVertex, x);
++		attrs[0].format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
++		attrs[0].componentCount = 2;
++		attrs[0].regIndex = sceGxmProgramParameterGetResourceIndex(pos_param);
++
++		attrs[1].streamIndex = 0;
++		attrs[1].offset = offsetof(VitaTexVertex, u);
++		attrs[1].format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
++		attrs[1].componentCount = 2;
++		attrs[1].regIndex = sceGxmProgramParameterGetResourceIndex(uv_param);
++
++		attrs[2].streamIndex = 0;
++		attrs[2].offset = offsetof(VitaTexVertex, color);
++		attrs[2].format = SCE_GXM_ATTRIBUTE_FORMAT_U8N;
++		attrs[2].componentCount = 4;
++		attrs[2].regIndex = sceGxmProgramParameterGetResourceIndex(col_param);
++
++		SceGxmVertexStream stream{};
++		stream.stride = sizeof(VitaTexVertex);
++		stream.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
++
++		if (sceGxmShaderPatcherCreateVertexProgram(this->shader_patcher, this->tex_v_id, attrs, 3, &stream, 1, &this->tex_v_prog) < 0) return false;
++
++		if (sceGxmShaderPatcherCreateFragmentProgram(
++				this->shader_patcher, this->tex_f_id,
++				SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
++				SCE_GXM_MULTISAMPLE_NONE, nullptr, tex_v_raw, &this->tex_f_prog) < 0) {
++			return false;
++		}
++
++		SceGxmBlendInfo blend{};
++		blend.colorMask = SCE_GXM_COLOR_MASK_ALL;
++		blend.colorFunc = SCE_GXM_BLEND_FUNC_ADD;
++		blend.alphaFunc = SCE_GXM_BLEND_FUNC_ADD;
++		blend.colorSrc = SCE_GXM_BLEND_FACTOR_SRC_ALPHA;
++		blend.colorDst = SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
++		blend.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
++		blend.alphaDst = SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
++
++		if (sceGxmShaderPatcherCreateFragmentProgram(
++				this->shader_patcher, this->tex_f_id,
++				SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
++				SCE_GXM_MULTISAMPLE_NONE, &blend, tex_v_raw, &this->tex_blend_f_prog) < 0) {
++			return false;
++		}
++	}
++
++	/* Static geometry buffer (indices + screen quad + 3 per-frame cursor quads) */
++	if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, sizeof(VitaGeomLayout), 4096, SCE_GXM_MEMORY_ATTRIB_READ, this->geom_mem)) return false;
++	auto *geom = static_cast<VitaGeomLayout *>(this->geom_mem.addr);
++	geom->indices[0] = 0;
++	geom->indices[1] = 1;
++	geom->indices[2] = 2;
++	geom->indices[3] = 2;
++	geom->indices[4] = 1;
++	geom->indices[5] = 3;
++	this->quad_indices = geom->indices;
++
++	geom->clear_verts[0] = { -1.0f,  1.0f };
++	geom->clear_verts[1] = {  1.0f,  1.0f };
++	geom->clear_verts[2] = { -1.0f, -1.0f };
++	geom->clear_verts[3] = {  1.0f, -1.0f };
++
++	geom->screen_verts[0] = { -1.0f,  1.0f, 0.0f, 0.0f, 0xFFFFFFFFu };
++	geom->screen_verts[1] = {  1.0f,  1.0f, 1.0f, 0.0f, 0xFFFFFFFFu };
++	geom->screen_verts[2] = { -1.0f, -1.0f, 0.0f, 1.0f, 0xFFFFFFFFu };
++	geom->screen_verts[3] = {  1.0f, -1.0f, 1.0f, 1.0f, 0xFFFFFFFFu };
++
++	/* Reserve 3 hardware notification words for zero-stall per-slot fencing. */
++	volatile uint32_t *notif_region = sceGxmGetNotificationRegion();
++	for (uint32_t i = 0; i < TEX_SLOTS; ++i) {
++		this->slot_notif_addr[i] = notif_region + i;
++		*this->slot_notif_addr[i] = 0;
++		this->slot_notif_seq[i] = 0;
++	}
++
++	/* Hardware cursor texture (128x128 U8U8U8U8_ABGR). */
++	const size_t cursor_bytes = static_cast<size_t>(CURSOR_TEX_SIZE) * CURSOR_TEX_SIZE * 4;
++	if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, cursor_bytes, 4096, SCE_GXM_MEMORY_ATTRIB_READ, this->cursor_tex_mem)) return false;
++	std::fill_n(static_cast<uint8_t *>(this->cursor_tex_mem.addr), cursor_bytes, uint8_t{0});
++	if (sceGxmTextureInitLinear(&this->cursor_texture, this->cursor_tex_mem.addr, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
++			CURSOR_TEX_SIZE, CURSOR_TEX_SIZE, 0) < 0) {
++		return false;
++	}
++	sceGxmTextureSetMinFilter(&this->cursor_texture, SCE_GXM_TEXTURE_FILTER_POINT);
++	sceGxmTextureSetMagFilter(&this->cursor_texture, SCE_GXM_TEXTURE_FILTER_POINT);
++	sceGxmTextureSetUAddrMode(&this->cursor_texture, SCE_GXM_TEXTURE_ADDR_CLAMP);
++	sceGxmTextureSetVAddrMode(&this->cursor_texture, SCE_GXM_TEXTURE_ADDR_CLAMP);
++
++	this->back_buf_idx = 0;
++	this->front_buf_idx = DISPLAY_BUFFERS - 1;
++	_vita_gxm_active = true;
++	return true;
++}
++
++void VideoDriver_Vita::ShutdownGxm()
++{
++	_vita_gxm_active = false;
++	if (this->gxm_ctx != nullptr) {
++		sceGxmFinish(this->gxm_ctx);
++	}
++	if (this->gxm_initialized) {
++		sceGxmDisplayQueueFinish();
++	}
++
++	this->FreeStreamingResources();
++	FreeGpuMem(this->cursor_tex_mem);
++	FreeGpuMem(this->geom_mem);
++
++	if (this->shader_patcher != nullptr) {
++		if (this->tex_blend_f_prog != nullptr) sceGxmShaderPatcherReleaseFragmentProgram(this->shader_patcher, this->tex_blend_f_prog);
++		if (this->tex_f_prog != nullptr) sceGxmShaderPatcherReleaseFragmentProgram(this->shader_patcher, this->tex_f_prog);
++		if (this->tex_v_prog != nullptr) sceGxmShaderPatcherReleaseVertexProgram(this->shader_patcher, this->tex_v_prog);
++		if (this->clear_f_prog != nullptr) sceGxmShaderPatcherReleaseFragmentProgram(this->shader_patcher, this->clear_f_prog);
++		if (this->clear_v_prog != nullptr) sceGxmShaderPatcherReleaseVertexProgram(this->shader_patcher, this->clear_v_prog);
++		if (this->tex_f_id != nullptr) sceGxmShaderPatcherUnregisterProgram(this->shader_patcher, this->tex_f_id);
++		if (this->tex_v_id != nullptr) sceGxmShaderPatcherUnregisterProgram(this->shader_patcher, this->tex_v_id);
++		if (this->clear_f_id != nullptr) sceGxmShaderPatcherUnregisterProgram(this->shader_patcher, this->clear_f_id);
++		if (this->clear_v_id != nullptr) sceGxmShaderPatcherUnregisterProgram(this->shader_patcher, this->clear_v_id);
++		sceGxmShaderPatcherDestroy(this->shader_patcher);
++		this->shader_patcher = nullptr;
++	}
++	this->tex_blend_f_prog = nullptr;
++	this->tex_f_prog = nullptr;
++	this->tex_v_prog = nullptr;
++	this->clear_f_prog = nullptr;
++	this->clear_v_prog = nullptr;
++	this->tex_f_id = nullptr;
++	this->tex_v_id = nullptr;
++	this->clear_f_id = nullptr;
++	this->clear_v_id = nullptr;
++
++	if (this->patcher_fragment_usse.addr != nullptr) sceGxmUnmapFragmentUsseMemory(this->patcher_fragment_usse.addr);
++	if (this->patcher_vertex_usse.addr != nullptr) sceGxmUnmapVertexUsseMemory(this->patcher_vertex_usse.addr);
++	FreeGpuMem(this->patcher_fragment_usse);
++	FreeGpuMem(this->patcher_vertex_usse);
++	FreeGpuMem(this->patcher_buffer);
++
++	for (uint32_t i = 0; i < DISPLAY_BUFFERS; ++i) {
++		if (this->display_syncs[i] != nullptr) {
++			sceGxmSyncObjectDestroy(this->display_syncs[i]);
++			this->display_syncs[i] = nullptr;
++		}
++		FreeGpuMem(this->display_mem[i]);
++	}
++
++	if (this->render_target != nullptr) {
++		sceGxmDestroyRenderTarget(this->render_target);
++		this->render_target = nullptr;
++	}
++	if (this->gxm_ctx != nullptr) {
++		sceGxmDestroyContext(this->gxm_ctx);
++		this->gxm_ctx = nullptr;
++	}
++	if (this->fragment_usse_ring.addr != nullptr) {
++		sceGxmUnmapFragmentUsseMemory(this->fragment_usse_ring.addr);
++	}
++	FreeGpuMem(this->fragment_usse_ring);
++	FreeGpuMem(this->fragment_ring);
++	FreeGpuMem(this->vertex_ring);
++	FreeGpuMem(this->vdm_ring);
++
++	if (this->gxm_host_mem != nullptr) {
++		::operator delete(this->gxm_host_mem);
++		this->gxm_host_mem = nullptr;
++	}
++	if (this->gxm_initialized) {
++		sceGxmTerminate();
++		this->gxm_initialized = false;
++	}
++}
++
++bool VideoDriver_Vita::InitDisplayDirect()
++{
++	const size_t disp_bytes = static_cast<size_t>(DISPLAY_STRIDE) * DISPLAY_HEIGHT * 4;
++	for (uint32_t i = 0; i < DISPLAY_BUFFERS; ++i) {
++		if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, disp_bytes, 256 * 1024, 0, this->display_mem[i])) {
++			return false;
++		}
++		std::fill_n(static_cast<uint8_t *>(this->display_mem[i].addr), disp_bytes, uint8_t{0});
++	}
++	this->back_buf_idx = 0;
++	return true;
++}
++
++void VideoDriver_Vita::ShutdownDisplayDirect()
++{
++	for (uint32_t i = 0; i < DISPLAY_BUFFERS; ++i) {
++		FreeGpuMem(this->display_mem[i]);
++	}
++}
++
++void VideoDriver_Vita::FreeStreamingResources()
++{
++	if (!this->use_display_direct && this->gxm_ctx != nullptr) {
++		for (uint32_t i = 0; i < TEX_SLOTS; ++i) {
++			if (this->slot_notif_addr[i] != nullptr && this->slot_notif_seq[i] != 0) {
++				SceGxmNotification n{ this->slot_notif_addr[i], this->slot_notif_seq[i] };
++				sceGxmNotificationWait(&n);
++			}
++		}
++	}
++
++	for (uint32_t i = 0; i < TEX_SLOTS; ++i) {
++		FreeGpuMem(this->tex_mem[i]);
++		FreeGpuMem(this->pal_mem[i]);
++	}
++	if (this->work_buf != nullptr) {
++		::operator delete(this->work_buf, std::align_val_t{64});
++		this->work_buf = nullptr;
++	}
++}
++
++void VideoDriver_Vita::MarkAllStripsDirty()
++{
++	const uint32_t num_strips = (static_cast<uint32_t>(this->logical_h) + STRIP_HEIGHT - 1) / STRIP_HEIGHT;
++	for (uint32_t s = 0; s < TEX_SLOTS; ++s) {
++		for (uint32_t st = 0; st < num_strips && st < MAX_STRIPS; ++st) {
++			this->slot_strips[s][st].x_min = 0;
++			this->slot_strips[s][st].x_max = static_cast<uint16_t>(this->logical_w);
++		}
++		for (uint32_t st = num_strips; st < MAX_STRIPS; ++st) {
++			this->slot_strips[s][st].Clear();
++		}
++	}
++}
++
++bool VideoDriver_Vita::CreateSurface(int w, int h, bool force)
++{
++	/* Constrain to strictly integer-scaled Vita resolutions (480x272 or 960x544). */
++	if (w <= 480 && h <= 272) {
++		w = 480;
++		h = 272;
++	} else {
++		w = 960;
++		h = 544;
++	}
++
++	const int bpp = BlitterFactory::GetCurrentBlitter()->GetScreenDepth();
++	if (bpp != 8 && bpp != 32) {
++		fmt::print(stderr, "[VITA] Unsupported blitter screen depth: {}\n", bpp);
++		fflush(stderr);
++		return false;
++	}
++
++	if (!force && this->work_buf != nullptr && w == this->logical_w && h == this->logical_h && bpp == this->logical_bpp) {
++		return true;
++	}
++
++	this->FreeStreamingResources();
++
++	this->logical_w = w;
++	this->logical_h = h;
++	this->logical_bpp = bpp;
++	const uint32_t bytes_per_px = static_cast<uint32_t>(bpp / 8);
++
++	/* Both 960 and 480 are exact multiples of 32 pixels, so linear textures need no extra padding
++	 * and sceGxmTextureInitLinear works natively on real SGX543 hardware for both P8_ABGR and ABGR8888. */
++	this->work_pitch_px = w;
++	this->work_pitch_bytes = this->work_pitch_px * static_cast<int>(bytes_per_px);
++
++	const size_t work_size = AlignUp(static_cast<size_t>(this->work_pitch_bytes) * static_cast<size_t>(h), 64);
++	this->work_buf = ::operator new(work_size, std::align_val_t{64}, std::nothrow);
++	if (this->work_buf == nullptr) {
++		return false;
++	}
++	std::fill_n(static_cast<uint8_t *>(this->work_buf), work_size, uint8_t{0});
++
++	if (!this->use_display_direct) {
++		this->tex_stride_px = static_cast<uint32_t>(this->work_pitch_px);
++		this->tex_stride_bytes = this->tex_stride_px * bytes_per_px;
++		const size_t tex_bytes = static_cast<size_t>(this->tex_stride_bytes) * static_cast<size_t>(h);
++		const SceGxmTextureFormat fmt = (bpp == 8) ? SCE_GXM_TEXTURE_FORMAT_P8_ABGR : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
++
++		for (uint32_t i = 0; i < TEX_SLOTS; ++i) {
++			if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, tex_bytes, 256 * 1024, SCE_GXM_MEMORY_ATTRIB_READ, this->tex_mem[i])) {
++				return false;
++			}
++			std::fill_n(static_cast<uint8_t *>(this->tex_mem[i].addr), tex_bytes, uint8_t{0});
++
++			int err = sceGxmTextureInitLinear(&this->screen_textures[i], this->tex_mem[i].addr, fmt,
++				static_cast<unsigned int>(w), static_cast<unsigned int>(h), 0);
++			if (err < 0) {
++				fmt::print(stderr, "[VITA] sceGxmTextureInitLinear failed: 0x{:08x}\n", static_cast<unsigned int>(err));
++				fflush(stderr);
++				return false;
++			}
++			sceGxmTextureSetMinFilter(&this->screen_textures[i], SCE_GXM_TEXTURE_FILTER_POINT);
++			sceGxmTextureSetMagFilter(&this->screen_textures[i], SCE_GXM_TEXTURE_FILTER_POINT);
++			sceGxmTextureSetUAddrMode(&this->screen_textures[i], SCE_GXM_TEXTURE_ADDR_CLAMP);
++			sceGxmTextureSetVAddrMode(&this->screen_textures[i], SCE_GXM_TEXTURE_ADDR_CLAMP);
++
++			if (bpp == 8) {
++				if (!AllocGpuMem(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 256 * sizeof(uint32_t), 4096,
++						SCE_GXM_MEMORY_ATTRIB_READ, this->pal_mem[i])) {
++					return false;
++				}
++				std::fill_n(static_cast<uint8_t *>(this->pal_mem[i].addr), 256 * sizeof(uint32_t), uint8_t{0});
++				err = sceGxmTextureSetPalette(&this->screen_textures[i], this->pal_mem[i].addr);
++				if (err < 0) {
++					fmt::print(stderr, "[VITA] sceGxmTextureSetPalette failed: 0x{:08x}\n", static_cast<unsigned int>(err));
++					fflush(stderr);
++					return false;
++				}
++			}
++
++			int val_err = sceGxmTextureValidate(&this->screen_textures[i]);
++			if (val_err < 0) {
++				fmt::print(stderr, "[VITA] sceGxmTextureValidate(slot={}) failed: 0x{:08x}\n", i, static_cast<unsigned int>(val_err));
++				fflush(stderr);
++				return false;
++			}
++		}
++	}
++
++	_screen.width = w;
++	_screen.height = h;
++	_screen.pitch = this->work_pitch_px;
++	_screen.dst_ptr = this->work_buf;
++
++	CopyPalette(this->local_palette, true);
++	for (int i = 0; i < 256; ++i) {
++		const Colour &c = this->local_palette.palette[i];
++		this->palette_abgr[i] = (0xFFu << 24) | (static_cast<uint32_t>(c.b) << 16) | (static_cast<uint32_t>(c.g) << 8) | static_cast<uint32_t>(c.r);
++	}
++	this->palette_slot_dirty.fill(true);
++	this->MarkAllStripsDirty();
++	this->cursor_sprites_dirty = true;
++	this->tex_slot_idx = 0;
++
++	BlitterFactory::GetCurrentBlitter()->PostResize();
++	GameSizeChanged();
++
++	_cursor.pos.x = Clamp(_cursor.pos.x, 0, std::max(0, _screen.width - 1));
++	_cursor.pos.y = Clamp(_cursor.pos.y, 0, std::max(0, _screen.height - 1));
++	_cursor.in_window = true;
++	_cursor.dirty = true;
++
++	SceKernelFreeMemorySizeInfo free_info{};
++	free_info.size = sizeof(free_info);
++	sceKernelGetFreeMemorySize(&free_info);
++	fmt::print(stderr, "[VITA] VideoDriver_Vita surface ready: {}x{} {}bpp backend={} (free MAIN={} MiB, CDRAM={} MiB)\n",
++		w, h, bpp, this->use_display_direct ? "display" : "gxm",
++		free_info.size_user / (1024 * 1024), free_info.size_cdram / (1024 * 1024));
++	fflush(stderr);
++	return true;
++}
++
++void VideoDriver_Vita::InitImeSupport()
++{
++	if (this->use_display_direct) return;
++	SceCommonDialogConfigParam cfg{};
++	sceCommonDialogConfigParamInit(&cfg);
++	sceCommonDialogSetConfigParam(&cfg);
++	if (sceSysmoduleIsLoaded(SCE_SYSMODULE_IME) != SCE_SYSMODULE_LOADED) {
++		this->ime_module_loaded = (sceSysmoduleLoadModule(SCE_SYSMODULE_IME) == 0);
++	} else {
++		this->ime_module_loaded = true;
++	}
++}
++
++void VideoDriver_Vita::ShutdownImeSupport()
++{
++	if (this->ime_active) {
++		sceImeDialogAbort();
++		sceImeDialogTerm();
++		this->ime_active = false;
++	}
++}
++
++void VideoDriver_Vita::EditBoxGainedFocus()
++{
++	this->edit_box_focused = true;
++	if (this->use_display_direct || !this->ime_module_loaded || this->ime_active) return;
++
++	this->ime_input_buf.fill(0);
++	this->ime_initial_buf.fill(0);
++
++	static const SceWChar16 title[] = { 'O', 'p', 'e', 'n', 'T', 'T', 'D', 0 };
++	SceImeDialogParam param{};
++	sceImeDialogParamInit(&param);
++	param.supportedLanguages = 0;
++	param.languagesForced = SCE_FALSE;
++	param.type = SCE_IME_TYPE_DEFAULT;
++	param.option = 0;
++	param.dialogMode = SCE_IME_DIALOG_DIALOG_MODE_WITH_CANCEL;
++	param.textBoxMode = SCE_IME_DIALOG_TEXTBOX_MODE_WITH_CLEAR;
++	param.title = title;
++	param.maxTextLength = SCE_IME_DIALOG_MAX_TEXT_LENGTH;
++	param.initialText = this->ime_initial_buf.data();
++	param.inputTextBuffer = this->ime_input_buf.data();
++
++	if (sceImeDialogInit(&param) >= 0) {
++		this->ime_active = true;
++	}
++}
++
++void VideoDriver_Vita::EditBoxLostFocus()
++{
++	this->edit_box_focused = false;
++	if (this->ime_active) {
++		sceImeDialogAbort();
++	}
++}
++
++void VideoDriver_Vita::PollImeDialog()
++{
++	if (!this->ime_active) return;
++
++	SceCommonDialogStatus st = sceImeDialogGetStatus();
++	if (st == SCE_COMMON_DIALOG_STATUS_FINISHED) {
++		SceImeDialogResult result{};
++		sceImeDialogGetResult(&result);
++		sceImeDialogTerm();
++		this->ime_active = false;
++
++		if (result.result == SCE_COMMON_DIALOG_RESULT_OK && result.button == SCE_IME_DIALOG_BUTTON_ENTER) {
++			std::string text = Utf16ToUtf8(this->ime_input_buf.data());
++			if (!text.empty()) {
++				HandleTextInput(text);
++			}
++			HandleKeypress(WKC_RETURN, 0);
++		}
++		this->MarkAllStripsDirty();
++	} else if (st == SCE_COMMON_DIALOG_STATUS_NONE) {
++		this->ime_active = false;
++	}
++}
++
++std::optional<std::string_view> VideoDriver_Vita::Start(const StringList &param)
++{
++	if (BlitterFactory::GetCurrentBlitter()->GetScreenDepth() == 0) return "Only real blitters supported";
++
++	auto backend = GetDriverParam(param, "backend");
++	this->use_display_direct = (backend.has_value() && *backend == "display");
++
++	/* Populate strictly integer-scaled full-screen Vita resolutions. */
++	_resolutions.clear();
++	_resolutions.emplace_back(480, 272);
++	_resolutions.emplace_back(960, 544);
++	_fullscreen = true;
++
++	if (_cur_resolution.width == 0 || _cur_resolution.height == 0) {
++		_cur_resolution = { 960, 544 };
++	}
++
++	if (this->use_display_direct) {
++		if (!this->InitDisplayDirect()) {
++			this->ShutdownDisplayDirect();
++			return "Failed to initialize direct SceDisplay backend";
++		}
++		this->driver_info = "vita (SceDisplay direct)";
++	} else {
++		if (!this->InitGxm()) {
++			this->ShutdownGxm();
++			return "Failed to initialize bare-metal SceGxm backend";
++		}
++		this->driver_info = "vita (bare-metal SceGxm)";
++	}
++
++	this->InitImeSupport();
++
++	if (!this->CreateSurface(static_cast<int>(_cur_resolution.width), static_cast<int>(_cur_resolution.height), true)) {
++		this->Stop();
++		return "Failed to allocate Vita video surface";
++	}
++
++	MarkWholeScreenDirty();
++
++	ControllerManager::Get().Initialize();
++	this->hid.Initialize();
++	this->last_input_tick = std::chrono::steady_clock::now();
++	this->last_power_tick = this->last_input_tick;
++
++	_cursor.in_window = true;
++	_cursor.pos = { _screen.width / 2, _screen.height / 2 };
++	_cursor.dirty = true;
++
++	this->is_game_threaded = !GetDriverParamBool(param, "no_threads") && !GetDriverParamBool(param, "no_thread");
++	return std::nullopt;
++}
++
++void VideoDriver_Vita::Stop()
++{
++	ControllerManager::Get().Shutdown();
++	this->ShutdownImeSupport();
++
++	if (this->use_display_direct) {
++		this->FreeStreamingResources();
++		this->ShutdownDisplayDirect();
++	} else {
++		this->ShutdownGxm();
++	}
++}
++
++void VideoDriver_Vita::MakeDirty(int left, int top, int width, int height)
++{
++	if (width <= 0 || height <= 0) return;
++	const int x0 = Clamp(left, 0, this->logical_w);
++	const int y0 = Clamp(top, 0, this->logical_h);
++	const int x1 = Clamp(left + width, x0, this->logical_w);
++	const int y1 = Clamp(top + height, y0, this->logical_h);
++	if (x0 >= x1 || y0 >= y1) return;
++
++	const uint32_t first_strip = static_cast<uint32_t>(y0) / STRIP_HEIGHT;
++	const uint32_t last_strip = std::min(MAX_STRIPS - 1, static_cast<uint32_t>(y1 - 1) / STRIP_HEIGHT);
++	const uint16_t ux0 = static_cast<uint16_t>(x0);
++	const uint16_t ux1 = static_cast<uint16_t>(x1);
++
++	for (uint32_t s = 0; s < TEX_SLOTS; ++s) {
++		for (uint32_t st = first_strip; st <= last_strip; ++st) {
++			this->slot_strips[s][st].Expand(ux0, ux1);
++		}
++	}
++}
++
++void VideoDriver_Vita::CheckPaletteAnim()
++{
++	if (!CopyPalette(this->local_palette)) return;
++
++	if (this->logical_bpp == 8) {
++		/* Hardware P8_ABGR palette LUT update: 0 texture pixel copies needed! */
++		const int first = this->local_palette.first_dirty;
++		const int count = this->local_palette.count_dirty;
++		for (int i = 0; i < count; ++i) {
++			const int idx = first + i;
++			const Colour &c = this->local_palette.palette[idx];
++			this->palette_abgr[idx] = (0xFFu << 24) | (static_cast<uint32_t>(c.b) << 16) | (static_cast<uint32_t>(c.g) << 8) | static_cast<uint32_t>(c.r);
++		}
++		this->palette_slot_dirty.fill(true);
++		this->cursor_sprites_dirty = true;
++		if (this->use_display_direct) {
++			this->MarkAllStripsDirty();
++		}
++		this->local_palette.count_dirty = 0;
++	} else {
++		/* 32bpp-anim blitter updates pixels in-place when PaletteAnimate runs in Paint(). */
++		this->MakeDirty(0, 0, this->logical_w, this->logical_h);
++	}
++}
++
++bool VideoDriver_Vita::UseSystemCursor()
++{
++	return !this->use_display_direct;
++}
++
++void VideoDriver_Vita::ClearSystemSprites()
++{
++	this->cached_cursor_sprites.clear();
++	this->cursor_sprites_dirty = true;
++}
++
++void VideoDriver_Vita::PopulateSystemSprites()
++{
++	if (this->use_display_direct) return;
++	bool same = (_cursor.sprites.size() == this->cached_cursor_sprites.size());
++	if (same) {
++		for (size_t i = 0; i < _cursor.sprites.size(); ++i) {
++			const auto &a = _cursor.sprites[i];
++			const auto &b = this->cached_cursor_sprites[i];
++			if (a.image != b.image || a.pos.x != b.pos.x || a.pos.y != b.pos.y) {
++				same = false;
++				break;
++			}
++		}
++	}
++	if (!same) {
++		this->cached_cursor_sprites = _cursor.sprites;
++		this->cursor_sprites_dirty = true;
++	}
++	if (this->cursor_sprites_dirty) {
++		this->UpdateCursorTextureIfNeeded();
++	}
++}
++
++void VideoDriver_Vita::UpdateCursorTextureIfNeeded()
++{
++	if (this->use_display_direct || this->cursor_tex_mem.addr == nullptr || _screen.dst_ptr == nullptr) return;
++	this->cursor_sprites_dirty = false;
++
++	auto *tex = static_cast<uint32_t *>(this->cursor_tex_mem.addr);
++	std::fill_n(tex, static_cast<size_t>(CURSOR_TEX_SIZE) * CURSOR_TEX_SIZE, uint32_t{0});
++
++	if (this->cached_cursor_sprites.empty()) {
++		/* Bootstrap fallback 14x14 white-with-black-outline arrow cursor. */
++		static constexpr int FALLBACK_W = 14;
++		static constexpr int FALLBACK_H = 14;
++		static constexpr const char *ARROW_BMP[FALLBACK_H] = {
++			"X.............",
++			"XX............",
++			"XOX...........",
++			"XOOX..........",
++			"XOOOX.........",
++			"XOOOOX........",
++			"XOOOOOX.......",
++			"XOOOOOOX......",
++			"XOOOOOOOX.....",
++			"XOOOOXXXXX....",
++			"XOOXOOX.......",
++			"XOX.XOOX......",
++			"XX...XOOX.....",
++			"......XX......",
++		};
++		for (int y = 0; y < FALLBACK_H; ++y) {
++			for (int x = 0; x < FALLBACK_W; ++x) {
++				char ch = ARROW_BMP[y][x];
++				if (ch == 'X') tex[y * CURSOR_TEX_SIZE + x] = 0xFF000000u;
++				else if (ch == 'O') tex[y * CURSOR_TEX_SIZE + x] = 0xFFFFFFFFu;
++			}
++		}
++		this->cursor_hotspot = { 0, 0 };
++		this->cursor_size = { FALLBACK_W, FALLBACK_H };
++		this->cursor_has_image = true;
++		return;
++	}
++
++	const int cw = Clamp(_cursor.total_size.x, 1, static_cast<int>(CURSOR_TEX_SIZE));
++	const int ch = Clamp(_cursor.total_size.y, 1, static_cast<int>(CURSOR_TEX_SIZE));
++	const int ox = -_cursor.total_offs.x;
++	const int oy = -_cursor.total_offs.y;
++
++	/* Safely rasterize cursor sprites using the active blitter on a saved (0,0) patch of _screen,
++	 * then immediately restore _screen (and anim_buf) without marking any strips dirty. */
++	Blitter *blitter = BlitterFactory::GetCurrentBlitter();
++	static ReusableBuffer<uint8_t> patch_backup;
++	uint8_t *backup = patch_backup.Allocate(blitter->BufferSize(cw, ch));
++	void *origin = blitter->MoveTo(_screen.dst_ptr, 0, 0);
++
++	blitter->CopyToBuffer(origin, backup, cw, ch);
++
++	if (this->logical_bpp == 8) {
++		auto *dst8 = static_cast<uint8_t *>(_screen.dst_ptr);
++		for (int y = 0; y < ch; ++y) {
++			std::fill_n(dst8 + y * _screen.pitch, static_cast<size_t>(cw), uint8_t{0});
++		}
++	} else {
++		auto *dst32 = static_cast<uint32_t *>(_screen.dst_ptr);
++		for (int y = 0; y < ch; ++y) {
++			std::fill_n(dst32 + y * _screen.pitch, static_cast<size_t>(cw), uint32_t{0});
++		}
++	}
++
++	DrawPixelInfo *old_dpi = _cur_dpi;
++	DrawPixelInfo cursor_dpi = _screen;
++	cursor_dpi.left = 0;
++	cursor_dpi.top = 0;
++	cursor_dpi.width = cw;
++	cursor_dpi.height = ch;
++	_cur_dpi = &cursor_dpi;
++
++	for (const auto &cs : this->cached_cursor_sprites) {
++		DrawSprite(cs.image.sprite, cs.image.pal, ox + cs.pos.x, oy + cs.pos.y);
++	}
++	_cur_dpi = old_dpi;
++
++	if (this->logical_bpp == 8) {
++		const auto *src8 = static_cast<const uint8_t *>(_screen.dst_ptr);
++		for (int y = 0; y < ch; ++y) {
++			const uint8_t *srow = src8 + y * _screen.pitch;
++			uint32_t *drow = tex + y * CURSOR_TEX_SIZE;
++			for (int x = 0; x < cw; ++x) {
++				uint8_t idx = srow[x];
++				drow[x] = (idx == 0) ? 0u : this->palette_abgr[idx];
++			}
++		}
++	} else {
++		const auto *src32 = static_cast<const uint32_t *>(_screen.dst_ptr);
++		for (int y = 0; y < ch; ++y) {
++			const uint32_t *srow = src32 + y * _screen.pitch;
++			uint32_t *drow = tex + y * CURSOR_TEX_SIZE;
++			for (int x = 0; x < cw; ++x) {
++				uint32_t px = srow[x];
++				drow[x] = (px == 0) ? 0u : (px | 0xFF000000u);
++			}
++		}
++	}
++
++	blitter->CopyFromBuffer(origin, backup, cw, ch);
++
++	this->cursor_hotspot = _cursor.total_offs;
++	this->cursor_size = { static_cast<uint>(cw), static_cast<uint>(ch) };
++	this->cursor_has_image = true;
++}
++
++void VideoDriver_Vita::UpdatePaletteSlot(uint32_t slot)
++{
++	if (this->logical_bpp != 8 || !this->palette_slot_dirty[slot] || this->pal_mem[slot].addr == nullptr) return;
++	std::copy_n(this->palette_abgr.data(), 256, static_cast<uint32_t *>(this->pal_mem[slot].addr));
++	this->palette_slot_dirty[slot] = false;
++}
++
++void VideoDriver_Vita::UploadDirtyStripsToSlot(uint32_t slot, int bpp)
++{
++	auto &strips = this->slot_strips[slot];
++	const uint32_t num_strips = (static_cast<uint32_t>(this->logical_h) + STRIP_HEIGHT - 1) / STRIP_HEIGHT;
++	const uint32_t bpp_bytes = static_cast<uint32_t>(bpp / 8);
++
++	struct DirtyStripJob {
++		uint32_t y0;
++		uint32_t y1;
++		uint32_t x0_bytes;
++		uint32_t copy_bytes;
++	};
++	DirtyStripJob jobs[MAX_STRIPS];
++	uint32_t job_count = 0;
++	size_t total_bytes = 0;
++
++	for (uint32_t st = 0; st < num_strips && st < MAX_STRIPS; ++st) {
++		if (!strips[st].IsDirty()) continue;
++		const uint32_t x0 = strips[st].x_min;
++		const uint32_t x1 = std::min<uint32_t>(strips[st].x_max, static_cast<uint32_t>(this->logical_w));
++		strips[st].Clear();
++		if (x0 >= x1) continue;
++
++		const uint32_t y0 = st * STRIP_HEIGHT;
++		const uint32_t y1 = std::min<uint32_t>(y0 + STRIP_HEIGHT, static_cast<uint32_t>(this->logical_h));
++		const uint32_t x0_b = x0 * bpp_bytes;
++		const uint32_t len_b = (x1 - x0) * bpp_bytes;
++		jobs[job_count++] = { y0, y1, x0_b, len_b };
++		total_bytes += static_cast<size_t>(y1 - y0) * len_b;
++	}
++
++	if (job_count == 0) return;
++
++	const auto *src_base = static_cast<const uint8_t *>(this->work_buf);
++	auto *dst_base = static_cast<uint8_t *>(this->tex_mem[slot].addr);
++	const uint32_t src_pitch = static_cast<uint32_t>(this->work_pitch_bytes);
++	const uint32_t dst_pitch = this->tex_stride_bytes;
++
++	auto run_range = [&](uint32_t begin_idx, uint32_t end_idx) {
++		for (uint32_t j = begin_idx; j < end_idx; ++j) {
++			const auto &job = jobs[j];
++			for (uint32_t y = job.y0; y < job.y1; ++y) {
++				NeonCopyBytes(dst_base + y * dst_pitch + job.x0_bytes,
++					src_base + y * src_pitch + job.x0_bytes,
++					job.copy_bytes);
++			}
++		}
++	};
++
++	/* Fan out large uploads (> 64 KiB) across all 3 ARM Cortex-A9 cores via VitaRenderPool. */
++	if (total_bytes >= 64 * 1024 && job_count >= 3) {
++		VitaRenderPool::Get().RunParallel(3, [&](uint32_t band, uint32_t bands) {
++			const uint32_t begin_idx = (job_count * band) / bands;
++			const uint32_t end_idx = (job_count * (band + 1)) / bands;
++			run_range(begin_idx, end_idx);
++		});
++	} else {
++		run_range(0, job_count);
++	}
++}
++
++void VideoDriver_Vita::PaintGxm()
++{
++	/* Handle 32bpp-anim CPU palette animation if active. */
++	if (this->local_palette.count_dirty != 0 && this->logical_bpp != 8) {
++		Blitter *blitter = BlitterFactory::GetCurrentBlitter();
++		if (blitter->UsePaletteAnimation() == Blitter::PaletteAnimation::Blitter) {
++			blitter->PaletteAnimate(this->local_palette);
++		}
++		this->local_palette.count_dirty = 0;
++	}
++
++	const uint32_t slot = this->tex_slot_idx;
++	bool has_dirty_strips = false;
++	const uint32_t num_strips = (static_cast<uint32_t>(this->logical_h) + STRIP_HEIGHT - 1) / STRIP_HEIGHT;
++	for (uint32_t st = 0; st < num_strips && st < MAX_STRIPS; ++st) {
++		if (this->slot_strips[slot][st].IsDirty()) {
++			has_dirty_strips = true;
++			break;
++		}
++	}
++
++	const bool pal_dirty = (this->logical_bpp == 8) && this->palette_slot_dirty[slot];
++	const bool cursor_moved = (_cursor.pos.x != this->last_cursor_pos.x || _cursor.pos.y != this->last_cursor_pos.y || _cursor.dirty);
++
++	/* Idle-frame VBlank sleep: 0% CPU and 0 GXM submissions when nothing visually changed. */
++	if (!has_dirty_strips && !pal_dirty && !cursor_moved && !this->ime_active) {
++		if (_video_vsync) {
++			sceDisplayWaitVblankStart();
++		}
++		return;
++	}
++
++	this->tex_slot_idx = (slot + 1) % TEX_SLOTS;
++
++	/* Zero-stall per-slot notification fence: wait only for THIS slot's previous render (2 frames ago). */
++	if (this->slot_notif_seq[slot] != 0) {
++		SceGxmNotification wait_notif{ this->slot_notif_addr[slot], this->slot_notif_seq[slot] };
++		sceGxmNotificationWait(&wait_notif);
++	}
++
++	if (pal_dirty) {
++		this->UpdatePaletteSlot(slot);
++	}
++	if (has_dirty_strips) {
++		this->UploadDirtyStripsToSlot(slot, this->logical_bpp);
++	}
++
++	static constexpr float IDENTITY_WVP[16] = {
++		1.0f, 0.0f, 0.0f, 0.0f,
++		0.0f, 1.0f, 0.0f, 0.0f,
++		0.0f, 0.0f, 1.0f, 0.0f,
++		0.0f, 0.0f, 0.0f, 1.0f,
++	};
++
++	auto *geom = static_cast<VitaGeomLayout *>(this->geom_mem.addr);
++	const uint32_t buf_idx = this->back_buf_idx;
++
++	static uint32_t gxm_err_logs = 0;
++	int begin_err = sceGxmBeginScene(
++		this->gxm_ctx,
++		0,
++		this->render_target,
++		nullptr,
++		nullptr,
++		this->display_syncs[buf_idx],
++		&this->display_surfaces[buf_idx],
++		&this->depth_stencil);
++	if (begin_err < 0 && gxm_err_logs < 10) {
++		++gxm_err_logs;
++		fmt::print(stderr, "[VITA] sceGxmBeginScene failed: 0x{:08x}\n", static_cast<unsigned int>(begin_err));
++		fflush(stderr);
++	}
++
++	/* Explicitly program SGX543 viewport, region clip, culling, and depth state for real Vita hardware. */
++	sceGxmSetViewportEnable(this->gxm_ctx, SCE_GXM_VIEWPORT_ENABLED);
++	sceGxmSetViewport(this->gxm_ctx, 480.0f, 480.0f, 272.0f, -272.0f, 0.5f, 0.5f);
++	sceGxmSetRegionClip(this->gxm_ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, DISPLAY_WIDTH - 1, DISPLAY_HEIGHT - 1);
++	sceGxmSetCullMode(this->gxm_ctx, SCE_GXM_CULL_NONE);
++	sceGxmSetFrontPolygonMode(this->gxm_ctx, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
++	sceGxmSetBackPolygonMode(this->gxm_ctx, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
++	sceGxmSetFrontDepthFunc(this->gxm_ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
++	sceGxmSetBackDepthFunc(this->gxm_ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
++	sceGxmSetFrontDepthWriteEnable(this->gxm_ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
++	sceGxmSetBackDepthWriteEnable(this->gxm_ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
++	sceGxmSetFrontFragmentProgramEnable(this->gxm_ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
++	sceGxmSetBackFragmentProgramEnable(this->gxm_ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
++
++	/* Draw full-screen game quad (1:1 or exact 2x2 nearest-neighbor integer scale). */
++	sceGxmSetVertexProgram(this->gxm_ctx, this->tex_v_prog);
++	sceGxmSetFragmentProgram(this->gxm_ctx, this->tex_f_prog);
++
++	void *wvp_buf = nullptr;
++	sceGxmReserveVertexDefaultUniformBuffer(this->gxm_ctx, &wvp_buf);
++	sceGxmSetUniformDataF(wvp_buf, this->param_tex_wvp, 0, 16, IDENTITY_WVP);
++
++	sceGxmSetFragmentTexture(this->gxm_ctx, 0, &this->screen_textures[slot]);
++	sceGxmSetVertexStream(this->gxm_ctx, 0, geom->screen_verts);
++	int draw_err = sceGxmDraw(this->gxm_ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, this->quad_indices, 6);
++	if (draw_err < 0 && gxm_err_logs < 10) {
++		++gxm_err_logs;
++		fmt::print(stderr, "[VITA] sceGxmDraw(screen) failed: 0x{:08x}\n", static_cast<unsigned int>(draw_err));
++		fflush(stderr);
++	}
++
++	/* Draw hardware cursor sprite quad (zero mutation of CPU work_buf!). */
++	if (_cursor.in_window && this->cursor_has_image && !this->ime_active) {
++		const float cx = static_cast<float>(_cursor.pos.x + this->cursor_hotspot.x);
++		const float cy = static_cast<float>(_cursor.pos.y + this->cursor_hotspot.y);
++		const float cw = static_cast<float>(this->cursor_size.width);
++		const float ch = static_cast<float>(this->cursor_size.height);
++		const float inv_w = 2.0f / static_cast<float>(this->logical_w);
++		const float inv_h = 2.0f / static_cast<float>(this->logical_h);
++
++		const float x0 = cx * inv_w - 1.0f;
++		const float x1 = (cx + cw) * inv_w - 1.0f;
++		const float y0 = 1.0f - cy * inv_h;
++		const float y1 = 1.0f - (cy + ch) * inv_h;
++		const float u1 = cw / static_cast<float>(CURSOR_TEX_SIZE);
++		const float v1 = ch / static_cast<float>(CURSOR_TEX_SIZE);
++
++		VitaTexVertex *cv = geom->cursor_verts[buf_idx];
++		cv[0] = { x0, y0, 0.0f, 0.0f, 0xFFFFFFFFu };
++		cv[1] = { x1, y0, u1,   0.0f, 0xFFFFFFFFu };
++		cv[2] = { x0, y1, 0.0f, v1,   0xFFFFFFFFu };
++		cv[3] = { x1, y1, u1,   v1,   0xFFFFFFFFu };
++
++		sceGxmSetFragmentProgram(this->gxm_ctx, this->tex_blend_f_prog);
++		sceGxmSetFragmentTexture(this->gxm_ctx, 0, &this->cursor_texture);
++		sceGxmSetVertexStream(this->gxm_ctx, 0, cv);
++		sceGxmDraw(this->gxm_ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, this->quad_indices, 6);
++	}
++
++	this->last_cursor_pos = _cursor.pos;
++	_cursor.dirty = false;
++
++	/* Signal per-slot hardware notification on fragment pipe completion (zero CPU stall). */
++	++this->slot_notif_seq[slot];
++	SceGxmNotification end_notif{ this->slot_notif_addr[slot], this->slot_notif_seq[slot] };
++	int end_err = sceGxmEndScene(this->gxm_ctx, nullptr, &end_notif);
++	if (end_err < 0 && gxm_err_logs < 10) {
++		++gxm_err_logs;
++		fmt::print(stderr, "[VITA] sceGxmEndScene failed: 0x{:08x}\n", static_cast<unsigned int>(end_err));
++		fflush(stderr);
++	}
++
++	if (this->ime_active) {
++		SceCommonDialogUpdateParam upd{};
++		upd.renderTarget.colorFormat = SCE_GXM_COLOR_FORMAT_A8B8G8R8;
++		upd.renderTarget.surfaceType = SCE_GXM_COLOR_SURFACE_LINEAR;
++		upd.renderTarget.width = DISPLAY_WIDTH;
++		upd.renderTarget.height = DISPLAY_HEIGHT;
++		upd.renderTarget.strideInPixels = DISPLAY_STRIDE;
++		upd.renderTarget.colorSurfaceData = this->display_mem[buf_idx].addr;
++		upd.renderTarget.depthSurfaceData = nullptr;
++		upd.displaySyncObject = this->display_syncs[buf_idx];
++		sceCommonDialogUpdate(&upd);
++	}
++
++	VitaDisplayCallbackData cb_data{ this->display_mem[buf_idx].addr, _video_vsync };
++	int q_err = sceGxmDisplayQueueAddEntry(
++		this->display_syncs[this->front_buf_idx],
++		this->display_syncs[buf_idx],
++		&cb_data);
++	if (q_err < 0 && gxm_err_logs < 10) {
++		++gxm_err_logs;
++		fmt::print(stderr, "[VITA] sceGxmDisplayQueueAddEntry failed: 0x{:08x}\n", static_cast<unsigned int>(q_err));
++		fflush(stderr);
++	}
++
++	this->front_buf_idx = buf_idx;
++	this->back_buf_idx = (buf_idx + 1) % DISPLAY_BUFFERS;
++}
++
++void VideoDriver_Vita::PaintDisplayDirect()
++{
++	if (this->local_palette.count_dirty != 0 && this->logical_bpp != 8) {
++		Blitter *blitter = BlitterFactory::GetCurrentBlitter();
++		if (blitter->UsePaletteAnimation() == Blitter::PaletteAnimation::Blitter) {
++			blitter->PaletteAnimate(this->local_palette);
++		}
++		this->local_palette.count_dirty = 0;
++	}
++
++	const uint32_t slot = this->back_buf_idx;
++	auto &strips = this->slot_strips[slot];
++	const uint32_t num_strips = (static_cast<uint32_t>(this->logical_h) + STRIP_HEIGHT - 1) / STRIP_HEIGHT;
++	bool any_dirty = false;
++	for (uint32_t st = 0; st < num_strips && st < MAX_STRIPS; ++st) {
++		if (strips[st].IsDirty()) {
++			any_dirty = true;
++			break;
++		}
++	}
++	if (!any_dirty) {
++		if (_video_vsync) sceDisplayWaitVblankStart();
++		return;
++	}
++
++	auto *fb32 = static_cast<uint32_t *>(this->display_mem[slot].addr);
++	const bool scale2x = (this->logical_w == 480 && this->logical_h == 272);
++
++	for (uint32_t st = 0; st < num_strips && st < MAX_STRIPS; ++st) {
++		if (!strips[st].IsDirty()) continue;
++		const uint32_t x0 = strips[st].x_min;
++		const uint32_t x1 = std::min<uint32_t>(strips[st].x_max, static_cast<uint32_t>(this->logical_w));
++		strips[st].Clear();
++		if (x0 >= x1) continue;
++
++		const uint32_t y0 = st * STRIP_HEIGHT;
++		const uint32_t y1 = std::min<uint32_t>(y0 + STRIP_HEIGHT, static_cast<uint32_t>(this->logical_h));
++
++		if (this->logical_bpp == 32 && !scale2x) {
++			const auto *src = static_cast<const uint8_t *>(this->work_buf);
++			auto *dst = reinterpret_cast<uint8_t *>(fb32);
++			for (uint32_t y = y0; y < y1; ++y) {
++				NeonCopyBytes(dst + y * DISPLAY_STRIDE * 4 + x0 * 4,
++					src + y * this->work_pitch_bytes + x0 * 4,
++					(x1 - x0) * 4);
++			}
++		} else if (this->logical_bpp == 8 && !scale2x) {
++			const auto *src8 = static_cast<const uint8_t *>(this->work_buf);
++			for (uint32_t y = y0; y < y1; ++y) {
++				const uint8_t *srow = src8 + y * this->work_pitch_px;
++				uint32_t *drow = fb32 + y * DISPLAY_STRIDE;
++				for (uint32_t x = x0; x < x1; ++x) {
++					drow[x] = this->palette_abgr[srow[x]];
++				}
++			}
++		} else if (this->logical_bpp == 8 && scale2x) {
++			const auto *src8 = static_cast<const uint8_t *>(this->work_buf);
++			for (uint32_t y = y0; y < y1; ++y) {
++				const uint8_t *srow = src8 + y * this->work_pitch_px;
++				uint32_t *d0 = fb32 + (y * 2) * DISPLAY_STRIDE;
++				uint32_t *d1 = d0 + DISPLAY_STRIDE;
++				for (uint32_t x = x0; x < x1; ++x) {
++					const uint32_t px = this->palette_abgr[srow[x]];
++					d0[x * 2] = px;
++					d0[x * 2 + 1] = px;
++					d1[x * 2] = px;
++					d1[x * 2 + 1] = px;
++				}
++			}
++		} else {
++			const auto *src32 = static_cast<const uint32_t *>(this->work_buf);
++			for (uint32_t y = y0; y < y1; ++y) {
++				const uint32_t *srow = src32 + y * this->work_pitch_px;
++				uint32_t *d0 = fb32 + (y * 2) * DISPLAY_STRIDE;
++				uint32_t *d1 = d0 + DISPLAY_STRIDE;
++				for (uint32_t x = x0; x < x1; ++x) {
++					const uint32_t px = srow[x];
++					d0[x * 2] = px;
++					d0[x * 2 + 1] = px;
++					d1[x * 2] = px;
++					d1[x * 2 + 1] = px;
++				}
++			}
++		}
++	}
++
++	SceDisplayFrameBuf fb{};
++	fb.size = sizeof(SceDisplayFrameBuf);
++	fb.base = this->display_mem[slot].addr;
++	fb.pitch = DISPLAY_STRIDE;
++	fb.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
++	fb.width = DISPLAY_WIDTH;
++	fb.height = DISPLAY_HEIGHT;
++	sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
++	if (_video_vsync) {
++		sceDisplayWaitVblankStart();
++	}
++
++	this->back_buf_idx = (slot + 1) % DISPLAY_BUFFERS;
++}
++
++void VideoDriver_Vita::Paint()
++{
++	PerformanceMeasurer framerate(PerformanceElement::Video);
++	if (this->use_display_direct) {
++		this->PaintDisplayDirect();
++	} else {
++		this->PaintGxm();
++	}
++}
++
++void VideoDriver_Vita::InputLoop()
++{
++	const auto now = std::chrono::steady_clock::now();
++	const float delta_s = std::chrono::duration<float>(now - this->last_input_tick).count();
++	this->last_input_tick = now;
++
++	if (this->screensaver_inhibited && (now - this->last_power_tick) >= std::chrono::seconds(1)) {
++		sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
++		this->last_power_tick = now;
++	}
++
++	this->PollImeDialog();
++
++	/* Skip game input while the system IME overlay is open. */
++	if (this->ime_active) return;
++
++	ControllerManager &ctrl = ControllerManager::Get();
++	ctrl.Tick(delta_s);
++	this->hid.Poll();
++
++	const bool old_ctrl_pressed = _ctrl_pressed;
++
++	_ctrl_pressed  = this->hid.IsCtrlHeld() || ctrl.IsActionHeld(ControllerAction::ModifierCtrl);
++	_shift_pressed = this->hid.IsShiftHeld() || ctrl.IsActionHeld(ControllerAction::ModifierShift);
++
++	this->fast_forward_key_pressed = (this->hid.IsTabHeld() && !this->hid.IsAltHeld()) || ctrl.IsActionHeld(ControllerAction::FastForward);
++
++	_dirkeys.Set(DirectionKey::Left,  this->hid.IsLeftHeld()  || ctrl.IsActionHeld(ControllerAction::PanLeft));
++	_dirkeys.Set(DirectionKey::Up,    this->hid.IsUpHeld()    || ctrl.IsActionHeld(ControllerAction::PanUp));
++	_dirkeys.Set(DirectionKey::Right, this->hid.IsRightHeld() || ctrl.IsActionHeld(ControllerAction::PanRight));
++	_dirkeys.Set(DirectionKey::Down,  this->hid.IsDownHeld()  || ctrl.IsActionHeld(ControllerAction::PanDown));
++
++	if (old_ctrl_pressed != _ctrl_pressed) HandleCtrlChanged();
++}
++
++void VideoDriver_Vita::MainLoop()
++{
++	this->StartGameThread();
++
++	while (!_exit_game) {
++		this->Tick();
++		this->SleepTillNextTick();
++	}
++
++	this->StopGameThread();
++}
++
++bool VideoDriver_Vita::ChangeResolution(int w, int h)
++{
++	return this->CreateSurface(w, h, true);
++}
++
++bool VideoDriver_Vita::ToggleFullscreen(bool /*fullscreen*/)
++{
++	_fullscreen = true;
++	return true;
++}
++
++void VideoDriver_Vita::ToggleVsync(bool vsync)
++{
++	_video_vsync = vsync;
++}
++
++bool VideoDriver_Vita::AfterBlitterChange()
++{
++	assert(BlitterFactory::GetCurrentBlitter()->GetScreenDepth() != 0);
++	return this->CreateSurface(this->logical_w, this->logical_h, true);
++}
++
++bool VideoDriver_Vita::LockVideoBuffer()
++{
++	if (this->buffer_locked) return false;
++	this->buffer_locked = true;
++	_screen.dst_ptr = this->work_buf;
++	return true;
++}
++
++void VideoDriver_Vita::UnlockVideoBuffer()
++{
++	this->buffer_locked = false;
++}
++
++void VideoDriver_Vita::SetScreensaverInhibited(bool inhibited)
++{
++	this->screensaver_inhibited = inhibited;
++	if (inhibited) {
++		sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
++		this->last_power_tick = std::chrono::steady_clock::now();
++	}
++}
++
++#endif /* __vita__ */
+diff --git a/src/video/vita_v.h b/src/video/vita_v.h
+new file mode 100644
+index 0000000..cfaeebe
+--- /dev/null
++++ b/src/video/vita_v.h
+@@ -0,0 +1,229 @@
++/*
++ * This file is part of OpenTTD.
++ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
++ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
++ */
++
++/** @file vita_v.h Bare-metal PS Vita SceGxm / SceDisplay video driver. */
++
++#ifndef VIDEO_VITA_H
++#define VIDEO_VITA_H
++
++#ifdef __vita__
++
++#include "video_driver.hpp"
++#include "vita_hid.h"
++
++#include <psp2/gxm.h>
++#include <psp2/ime_dialog.h>
++#include <psp2/kernel/sysmem.h>
++#include <psp2/types.h>
++
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <string>
++
++/** Bare-metal PS Vita video driver (SceGxm default + optional zero-GXM SceDisplay direct scanout). */
++class VideoDriver_Vita : public VideoDriver {
++public:
++	VideoDriver_Vita() : VideoDriver(true, false) {}
++
++	std::optional<std::string_view> Start(const StringList &param) override;
++	void Stop() override;
++
++	void MakeDirty(int left, int top, int width, int height) override;
++	void MainLoop() override;
++
++	bool ChangeResolution(int w, int h) override;
++	bool ToggleFullscreen(bool fullscreen) override;
++	void ToggleVsync(bool vsync) override;
++	bool AfterBlitterChange() override;
++
++	bool UseSystemCursor() override;
++	void PopulateSystemSprites() override;
++	void ClearSystemSprites() override;
++
++	bool HasEfficient8Bpp() const override { return true; }
++
++	void EditBoxLostFocus() override;
++	void EditBoxGainedFocus() override;
++
++	std::vector<int> GetListOfMonitorRefreshRates() override { return { 60 }; }
++	std::string_view GetInfoString() const override { return this->driver_info; }
++	std::string_view GetName() const override { return "vita"; }
++
++	void SetScreensaverInhibited(bool inhibited) override;
++
++	/** True when GXM context is active (used by ShowOSErrorBox for SceMsgDialog vs direct framebuffer). */
++	static bool IsGxmActive();
++
++protected:
++	Dimension GetScreenSize() const override { return { 960, 544 }; }
++	void InputLoop() override;
++	bool LockVideoBuffer() override;
++	void UnlockVideoBuffer() override;
++	void Paint() override;
++	void CheckPaletteAnim() override;
++
++private:
++	static constexpr uint32_t DISPLAY_WIDTH = 960;
++	static constexpr uint32_t DISPLAY_HEIGHT = 544;
++	static constexpr uint32_t DISPLAY_STRIDE = 960;
++	static constexpr uint32_t DISPLAY_BUFFERS = 3;
++	static constexpr uint32_t TEX_SLOTS = 3;
++	static constexpr uint32_t STRIP_HEIGHT = 16;
++	static constexpr uint32_t MAX_STRIPS = (DISPLAY_HEIGHT + STRIP_HEIGHT - 1) / STRIP_HEIGHT; // 34
++	static constexpr uint32_t CURSOR_TEX_SIZE = 128;
++
++	struct StripRange {
++		uint16_t x_min = 0xFFFF;
++		uint16_t x_max = 0;
++
++		bool IsDirty() const { return this->x_min < this->x_max; }
++		void Clear() { this->x_min = 0xFFFF; this->x_max = 0; }
++		void Expand(uint16_t left, uint16_t right)
++		{
++			if (left < this->x_min) this->x_min = left;
++			if (right > this->x_max) this->x_max = right;
++		}
++	};
++
++	struct GpuBlock {
++		SceUID uid = -1;
++		void *addr = nullptr;
++		size_t size = 0;
++		bool gxm_mapped = false;
++	};
++
++	/* GXM / Display lifecycle */
++	bool InitGxm();
++	void ShutdownGxm();
++	bool InitDisplayDirect();
++	void ShutdownDisplayDirect();
++
++	bool CreateSurface(int w, int h, bool force);
++	void FreeStreamingResources();
++	void MarkAllStripsDirty();
++
++	/* Rendering paths */
++	void PaintGxm();
++	void PaintDisplayDirect();
++	void UploadDirtyStripsToSlot(uint32_t slot, int bpp);
++	void UpdatePaletteSlot(uint32_t slot);
++	void UpdateCursorTextureIfNeeded();
++
++	/* IME dialog */
++	void InitImeSupport();
++	void ShutdownImeSupport();
++	void PollImeDialog();
++
++	/* GPU memory helpers */
++	static bool AllocGpuMem(SceKernelMemBlockType type, size_t size, size_t align, uint32_t gxm_attribs, GpuBlock &out);
++	static void FreeGpuMem(GpuBlock &blk);
++
++	bool use_display_direct = false;
++	bool buffer_locked = false;
++	bool edit_box_focused = false;
++	bool screensaver_inhibited = false;
++	std::string driver_info;
++
++	Palette local_palette{};
++	std::array<bool, TEX_SLOTS> palette_slot_dirty{ true, true, true };
++	std::array<uint32_t, 256> palette_abgr{};
++
++	/* Cached CPU working buffer (USER_RW, 64-byte aligned) */
++	void *work_buf = nullptr;
++	int logical_w = 960;
++	int logical_h = 544;
++	int logical_bpp = 8;
++	int work_pitch_px = 960;
++	int work_pitch_bytes = 960;
++
++	/* 34-strip dirty tracking per slot */
++	std::array<std::array<StripRange, MAX_STRIPS>, TEX_SLOTS> slot_strips{};
++	uint32_t tex_slot_idx = 0;
++
++	/* SceGxm core state */
++	bool gxm_initialized = false;
++	void *gxm_host_mem = nullptr;
++	SceGxmContext *gxm_ctx = nullptr;
++	GpuBlock vdm_ring{};
++	GpuBlock vertex_ring{};
++	GpuBlock fragment_ring{};
++	GpuBlock fragment_usse_ring{};
++	SceGxmRenderTarget *render_target = nullptr;
++	SceGxmDepthStencilSurface depth_stencil{};
++
++	std::array<GpuBlock, DISPLAY_BUFFERS> display_mem{};
++	std::array<SceGxmColorSurface, DISPLAY_BUFFERS> display_surfaces{};
++	std::array<SceGxmSyncObject *, DISPLAY_BUFFERS> display_syncs{};
++	uint32_t back_buf_idx = 0;
++	uint32_t front_buf_idx = 0;
++
++	/* Shader patcher & programs */
++	SceGxmShaderPatcher *shader_patcher = nullptr;
++	GpuBlock patcher_buffer{};
++	GpuBlock patcher_vertex_usse{};
++	GpuBlock patcher_fragment_usse{};
++
++	SceGxmShaderPatcherId clear_v_id = nullptr;
++	SceGxmShaderPatcherId clear_f_id = nullptr;
++	SceGxmShaderPatcherId tex_v_id = nullptr;
++	SceGxmShaderPatcherId tex_f_id = nullptr;
++
++	SceGxmVertexProgram *clear_v_prog = nullptr;
++	SceGxmFragmentProgram *clear_f_prog = nullptr;
++	SceGxmVertexProgram *tex_v_prog = nullptr;
++	SceGxmFragmentProgram *tex_f_prog = nullptr;
++	SceGxmFragmentProgram *tex_blend_f_prog = nullptr;
++
++	const SceGxmProgramParameter *param_clear_color = nullptr;
++	const SceGxmProgramParameter *param_tex_wvp = nullptr;
++
++	/* Static geometry buffers (clear quad, screen quad, per-frame cursor quad, indices) */
++	GpuBlock geom_mem{};
++	uint16_t *quad_indices = nullptr;
++
++	/* 3x streaming screen textures + 3x 256-entry palette LUTs + SceGxmNotification fences */
++	std::array<GpuBlock, TEX_SLOTS> tex_mem{};
++	std::array<SceGxmTexture, TEX_SLOTS> screen_textures{};
++	std::array<GpuBlock, TEX_SLOTS> pal_mem{};
++	uint32_t tex_stride_px = 960;
++	uint32_t tex_stride_bytes = 960;
++	std::array<volatile uint32_t *, TEX_SLOTS> slot_notif_addr{};
++	std::array<uint32_t, TEX_SLOTS> slot_notif_seq{};
++
++	/* Hardware cursor sprite texture (128x128 U8U8U8U8_ABGR) */
++	GpuBlock cursor_tex_mem{};
++	SceGxmTexture cursor_texture{};
++	Point last_cursor_pos{ -1, -1 };
++	Point cursor_hotspot{ 0, 0 };
++	Dimension cursor_size{ 0, 0 };
++	bool cursor_has_image = false;
++	bool cursor_sprites_dirty = true;
++	std::vector<CursorSprite> cached_cursor_sprites;
++
++	/* IME dialog state */
++	bool ime_module_loaded = false;
++	bool ime_active = false;
++	std::array<SceWChar16, SCE_IME_DIALOG_MAX_TEXT_LENGTH + 1> ime_input_buf{};
++	std::array<SceWChar16, SCE_IME_DIALOG_MAX_TEXT_LENGTH + 1> ime_initial_buf{};
++
++	/* Input & power tick timing */
++	VitaHid hid{};
++	std::chrono::steady_clock::time_point last_input_tick{};
++	std::chrono::steady_clock::time_point last_power_tick{};
++};
++
++/** Factory for the PS Vita video driver. */
++class FVideoDriver_Vita : public DriverFactoryBase {
++public:
++	FVideoDriver_Vita() : DriverFactoryBase(Driver::Type::Video, 10, "vita", "PS Vita Bare-Metal SceGxm / SceDisplay Video Driver") {}
++	std::unique_ptr<Driver> CreateInstance() const override { return std::make_unique<VideoDriver_Vita>(); }
++};
++
++#endif /* __vita__ */
++
++#endif /* VIDEO_VITA_H */
 diff --git a/src/viewport.cpp b/src/viewport.cpp
 index 1ef83d7..605817c 100644
 --- a/src/viewport.cpp
